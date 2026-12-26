@@ -29,7 +29,8 @@ echo "==> Installing BunbunGo into $APP_DIR"
 mkdir -p "$APP_DIR" "$BIN_DIR" "$APPS_DIR" "$ICON_DIR"
 
 for f in bunbungo.py bunbungo_import.py bunbungo_theme.py bunbungo_icons.py \
-         bunbungo_store.py bunbungo_downloads.py bunbungo_widgets.py bunbungo_pages.py; do
+         bunbungo_store.py bunbungo_downloads.py bunbungo_widgets.py bunbungo_pages.py \
+         bunbungo_blocker.py bunbungo_extensions.py bunbungo_emoji.py; do
     install -m 644 "$SRC/$f" "$APP_DIR/$f"
 done
 rm -rf "$APP_DIR/assets" "$APP_DIR/__pycache__"

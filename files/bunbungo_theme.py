@@ -235,6 +235,39 @@ QTabBar QToolButton {
     width: 20px;
 }
 
+QPlainTextEdit {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 9px;
+    padding: 7px 9px;
+    color: $text;
+    selection-background-color: $accent;
+    selection-color: $accent_text;
+}
+QPlainTextEdit:focus { border: 1px solid $accent; }
+
+#PaneFrame { background: $bg; border: 1px solid transparent; }
+#PaneFrame[split="true"] { border: 1px solid $border; }
+#PaneFrame[active="true"] { border: 1px solid $accent; }
+#PaneHeader { background: $surface_alt; border: none; border-bottom: 1px solid $border; }
+#PaneTitle { background: transparent; color: $text_muted; font-size: 11px; font-weight: 600; }
+#PaneTitle[active="true"] { color: $text; }
+QSplitter#SplitHost { background: $bg; }
+QSplitter::handle { background: $border; }
+QSplitter::handle:horizontal { width: 4px; }
+QSplitter::handle:hover { background: $accent; }
+#EmojiPopup { background: $surface; border: 1px solid $border_strong; border-radius: 14px; }
+#EmojiSearch {
+    background: $surface_alt;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 6px 10px;
+    font-size: 13px;
+}
+#EmojiSearch:focus { border: 1px solid $accent; background: $surface; }
+#MatchPill { background: $surface_alt; color: $text_muted; border-radius: 7px; padding: 2px 7px; font-size: 10px; font-weight: 600; }
+#ExtSection { background: $surface; border: 1px solid $border; border-radius: 16px; }
+
 QListWidget { background: transparent; border: none; outline: none; }
 QListWidget::item { border: none; padding: 0; background: transparent; }
 QListWidget::item:selected { background: transparent; }

@@ -17,7 +17,15 @@ SEARCH_ENGINES = {
     "Bing": "https://www.bing.com/search?q={query}",
 }
 
-INTERNAL_PAGES = ("newtab", "history", "bookmarks", "downloads", "settings", "about")
+INTERNAL_PAGES = (
+    "newtab",
+    "history",
+    "bookmarks",
+    "downloads",
+    "extensions",
+    "settings",
+    "about",
+)
 
 DEFAULT_QUICKLINKS = [
     {"title": "GitHub", "url": "https://github.com"},
@@ -37,7 +45,11 @@ DEFAULTS = {
     "memory_saver": True,
     "discard_seconds": 120,
     "force_dark": False,
+    "ad_blocker": True,
+    "cosmetic_filtering": True,
     "download_dir": "~/Downloads",
+    "last_upload_dir": "",
+    "recent_emojis": [],
     "window_geometry": "",
     "was_maximized": False,
 }
@@ -127,6 +139,25 @@ class Store(QObject):
             self._settings["theme"] = "light"
         if self._settings.get("search_engine") not in SEARCH_ENGINES:
             self._settings["search_engine"] = "DuckDuckGo Lite"
+        recent = self._settings.get("recent_emojis")
+        if not isinstance(recent, list):
+            recent = []
+        self._settings["recent_emojis"] = [e for e in recent if isinstance(e, str) and e][:24]
+        if not isinstance(self._settings.get("last_upload_dir"), str):
+            self._settings["last_upload_dir"] = ""
+        for _key in (
+            "restore_session",
+            "bookmarks_bar",
+            "show_status_bar",
+            "memory_saver",
+            "force_dark",
+            "ad_blocker",
+            "cosmetic_filtering",
+        ):
+            if not isinstance(self._settings.get(_key), bool):
+                self._settings[_key] = DEFAULTS[_key]
+        if not isinstance(self._settings.get("download_dir"), str) or not self._settings.get("download_dir"):
+            self._settings["download_dir"] = DEFAULTS["download_dir"]
 
         self.bookmarks = [
             b for b in _read_json(self.bookmarks_path, [])
@@ -273,8 +304,11 @@ class Store(QObject):
         self.quicklinksChanged.emit()
 
     # ------------------------------------------------------------ session
-    def save_session(self, tabs, active):
-        _write_json(self.session_path, {"tabs": tabs, "active": active})
+    def save_session(self, tabs, active, split=None):
+        payload = {"tabs": tabs, "active": active}
+        if isinstance(split, int) and 0 <= split < len(tabs):
+            payload["split"] = split
+        _write_json(self.session_path, payload)
 
     def load_session(self):
         data = _read_json(self.session_path, {})
@@ -287,7 +321,11 @@ class Store(QObject):
         active = data.get("active", 0)
         if not isinstance(active, int) or not (0 <= active < len(clean)):
             active = 0
-        return {"tabs": clean, "active": active}
+        result = {"tabs": clean, "active": active}
+        split = data.get("split")
+        if isinstance(split, int) and 0 <= split < len(clean) and split != active:
+            result["split"] = split
+        return result
 
     # ------------------------------------------------------------ helpers
     def search_engine_name(self):

@@ -1,6 +1,8 @@
 """Native pages for BunbunGo: new tab, history, bookmarks, downloads and settings."""
 import datetime
+import json
 import os
+import re
 import subprocess
 
 from PyQt6.QtCore import (
@@ -21,6 +23,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QBrush,
     QColor,
+    QDesktopServices,
     QFont,
     QFontMetrics,
     QLinearGradient,
@@ -28,9 +31,12 @@ from PyQt6.QtGui import (
     QPen,
     QRadialGradient,
 )
+from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QApplication,
+    QDialog,
+    QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
     QGridLayout,
@@ -38,6 +44,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -63,6 +70,7 @@ from bunbungo_widgets import (
     make_button,
     mix,
     repolish,
+    rounded_mask,
     theme,
 )
 
@@ -100,6 +108,98 @@ def empty_state(icon_name, title, text, bg_role="accent_soft", fg_role="accent")
     lay.addWidget(t)
     lay.addWidget(d)
     return w
+
+
+class InstallDialog(QDialog):
+    """Small dialog for pasting extension code or typing an address."""
+
+    def __init__(self, parent, title, hint, initial="", save_text="Install", multiline=True, placeholder=""):
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setModal(True)
+        self._drag = None
+        self.multiline = bool(multiline)
+        self.setStyleSheet("QDialog { background: transparent; }")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        card = QFrame()
+        card.setObjectName("DialogCard")
+        card.setFixedWidth(620 if multiline else 460)
+        outer.addWidget(card)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(24, 22, 24, 18)
+        layout.setSpacing(8)
+        heading = QLabel(title)
+        heading.setObjectName("DialogTitle")
+        layout.addWidget(heading)
+        if hint:
+            lbl = QLabel(hint)
+            lbl.setObjectName("SettingDesc")
+            lbl.setWordWrap(True)
+            layout.addWidget(lbl)
+        layout.addSpacing(4)
+        if multiline:
+            self.edit = QPlainTextEdit()
+            self.edit.setPlainText(initial)
+            self.edit.setPlaceholderText(placeholder)
+            self.edit.setMinimumHeight(250)
+            layout.addWidget(self.edit)
+        else:
+            self.edit = QLineEdit(initial)
+            self.edit.setPlaceholderText(placeholder)
+            layout.addWidget(self.edit)
+        layout.addSpacing(8)
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btns.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.setProperty("variant", "ghost")
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton(save_text)
+        ok.setProperty("variant", "primary")
+        ok.setDefault(True)
+        ok.clicked.connect(self._accept)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        layout.addLayout(btns)
+        if not multiline:
+            self.edit.returnPressed.connect(self._accept)
+
+    def text(self):
+        return self.edit.toPlainText() if self.multiline else self.edit.text()
+
+    def _accept(self):
+        if self.text().strip():
+            self.accept()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+        super().mouseReleaseEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, lambda: self.setMask(rounded_mask(self.width(), self.height(), 16)))
+
+    @staticmethod
+    def get_text(parent, title, hint, initial="", save_text="Install", multiline=True, placeholder=""):
+        dlg = InstallDialog(parent, title, hint, initial, save_text, multiline, placeholder)
+        dlg.adjustSize()
+        if parent is not None:
+            g = parent.mapToGlobal(QPoint(0, 0))
+            dlg.move(g.x() + (parent.width() - dlg.width()) // 2, g.y() + max(30, (parent.height() - dlg.height()) // 2 - 20))
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            return dlg.text().strip()
+        return None
 
 
 # ============================================================== scroll page
@@ -394,6 +494,9 @@ class NewTabPage(QWidget):
         self.search_input.setObjectName("SearchInput")
         self.search_input.setPlaceholderText("Search the web or type a URL")
         sf.addWidget(self.search_input, 1)
+        self.emoji_btn = IconButton("smile", "Emoji picker (Ctrl+Shift+.)", 32, 16, "text_muted")
+        self.emoji_btn.clicked.connect(self._open_emoji)
+        sf.addWidget(self.emoji_btn)
         self.go_btn = IconButton("arrow_right", "Go", 38, 18, "accent", bubble_role="accent_soft")
         sf.addWidget(self.go_btn)
         self._shadow = QGraphicsDropShadowEffect(self.search_field)
@@ -503,6 +606,10 @@ class NewTabPage(QWidget):
         text = self.search_input.text().strip()
         if text:
             self.browser.navigate_text(text)
+
+    def _open_emoji(self):
+        self.search_input.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.browser.show_emoji_picker(self.emoji_btn, target=self.search_input)
 
     def focus_search(self):
         self.search_input.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -890,6 +997,9 @@ class DownloadsPage(ScrollPage):
     def __init__(self, browser, parent=None):
         super().__init__(browser, "Downloads", "Files are saved to your Downloads folder.", "download")
         self.manager = browser.downloads
+        self.folder_btn = make_button("Open folder", "soft", "folder", "accent")
+        self.add_action(self.folder_btn)
+        self.folder_btn.clicked.connect(self.manager.open_folder)
         self.clear_btn = make_button("Clear finished", "ghost", "trash", "text_muted")
         self.add_action(self.clear_btn)
         self.clear_btn.clicked.connect(self.manager.clear_finished)
@@ -921,6 +1031,457 @@ class DownloadsPage(ScrollPage):
                 row.update_item(item)
             except RuntimeError:
                 pass
+
+
+# ================================================================ extensions
+_EXT_TEMPLATE = """{
+  "name": "My site tweak",
+  "matches": ["example.com"],
+  "description": "What this extension does",
+  "css": "/* CSS injected into matching pages */\\nbody { }",
+  "js": "/* JavaScript run on matching pages */\\nconsole.log('BunbunGo extension ready');"
+}"""
+
+
+def _friendly_match(pattern):
+    p = str(pattern or "")
+    if p in ("<all_urls>", "*"):
+        return "All sites"
+    if p.startswith("/") and p.endswith("/") and len(p) > 2:
+        return p[:24] + ("…" if len(p) > 24 else "")
+    p = re.sub(r"^\*://", "", p)
+    p = re.sub(r"^\*\.", "", p)
+    if p.endswith("/*"):
+        p = p[:-2]
+    return p or str(pattern)
+
+
+def _guess_extension_filename(text):
+    stripped = (text or "").lstrip()
+    if stripped.startswith("{"):
+        return "extension.json"
+    if "==UserScript==" in text:
+        return "userscript.user.js"
+    if re.search(r"\b(function|const|let|var|document|window|console|setTimeout|querySelector)\b|=>", text):
+        return "script.user.js"
+    return "style.css"
+
+
+class ExtensionRow(QWidget):
+    def __init__(self, ext, page):
+        super().__init__()
+        self.ext = ext
+        self.page = page
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(20, 12, 16, 12)
+        lay.setSpacing(14)
+        lay.addWidget(IconBadge("puzzle", 34, 17, "accent_soft", "yellow", 10), 0, Qt.AlignmentFlag.AlignVCenter)
+        texts = QVBoxLayout()
+        texts.setSpacing(3)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        name = QLabel(ext.get("name") or "Untitled extension")
+        name.setObjectName("SettingTitle")
+        top.addWidget(name)
+        ver = QLabel("v" + str(ext.get("version") or "1.0"))
+        ver.setObjectName("MatchPill")
+        top.addWidget(ver)
+        matches = ext.get("matches") or []
+        if matches == ["<all_urls>"]:
+            msum = "All sites"
+        else:
+            msum = ", ".join(_friendly_match(m) for m in matches[:3])
+            if len(matches) > 3:
+                msum += f" +{len(matches) - 3}"
+        mtag = QLabel(msum)
+        mtag.setObjectName("MatchPill")
+        top.addWidget(mtag)
+        top.addStretch(1)
+        texts.addLayout(top)
+        dlabel = QLabel(ext.get("description") or "No description.")
+        dlabel.setObjectName("SettingDesc")
+        dlabel.setWordWrap(True)
+        texts.addWidget(dlabel)
+        bits = []
+        if ext.get("css"):
+            bits.append(f"CSS {len(ext['css'].splitlines())} line{'s' if len(ext['css'].splitlines()) != 1 else ''}")
+        if ext.get("js"):
+            bits.append(f"JS {len(ext['js'].splitlines())} line{'s' if len(ext['js'].splitlines()) != 1 else ''}")
+        if ext.get("run_at") and ext.get("run_at") != "document_end":
+            bits.append(f"runs at {ext['run_at']}")
+        excl = ext.get("exclude") or []
+        if excl:
+            bits.append("except " + ", ".join(_friendly_match(m) for m in excl[:2]))
+        meta = QLabel("  ·  ".join(bits))
+        meta.setObjectName("StatusText")
+        meta.setWordWrap(True)
+        texts.addWidget(meta)
+        lay.addLayout(texts, 1)
+        self.toggle = ToggleSwitch(bool(ext.get("enabled", True)))
+        self.toggle.setToolTip("Enable or disable this extension")
+        self.toggle.toggled.connect(lambda v, eid=ext.get("id"): page._toggle_extension(eid, v))
+        lay.addWidget(self.toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+        remove = IconButton("trash", "Remove extension", 30, 15, "text_muted", color_role_hover="red")
+        remove.clicked.connect(lambda: page._remove_extension(ext.get("id")))
+        lay.addWidget(remove, 0, Qt.AlignmentFlag.AlignVCenter)
+
+
+class ExtensionsPage(ScrollPage):
+    def __init__(self, browser, parent=None):
+        super().__init__(browser, "Extensions & filters", "", "puzzle", "accent_soft", "yellow")
+        self.manager = browser.context.extensions
+        self.blocker = browser.context.blocker
+        self._nam = None
+        self._pending_reply = None
+        self._refresh_scheduled = False
+
+        add_file = make_button("Install file…", "soft", "upload", "accent")
+        add_file.clicked.connect(self._install_from_file)
+        from_url = make_button("From URL…", "soft", "external", "accent")
+        from_url.clicked.connect(self._install_from_url)
+        paste = make_button("Paste code…", "primary", "plus", "accent_text")
+        paste.clicked.connect(self._paste_code)
+        for b in (add_file, from_url, paste):
+            self.add_action(b)
+
+        self.manager.changed.connect(self._queue_refresh)
+        self.blocker.changed.connect(self._queue_refresh)
+        self.store.settingsChanged.connect(self._on_setting_changed)
+        self._refresh_extensions()
+
+    # ---- refresh
+    def _queue_refresh(self, *args):
+        if self._refresh_scheduled:
+            return
+        self._refresh_scheduled = True
+        QTimer.singleShot(0, self._queued_refresh)
+
+    def _queued_refresh(self):
+        self._refresh_scheduled = False
+        self._refresh_extensions()
+
+    def _on_setting_changed(self, key, value):
+        if key in ("ad_blocker", "cosmetic_filtering"):
+            self._queue_refresh()
+
+    def _section(self, label, rows):
+        head = QLabel(label.upper())
+        head.setObjectName("SectionLabel")
+        hwrap = QWidget()
+        hl = QVBoxLayout(hwrap)
+        hl.setContentsMargins(8, 0, 8, 6)
+        hl.addWidget(head)
+        self.body.addSpacing(4)
+        self.body.addWidget(hwrap)
+        card = QFrame()
+        card.setObjectName("Card")
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(0, 4, 0, 4)
+        cv.setSpacing(0)
+        for i, row in enumerate(rows):
+            if i > 0:
+                cv.addWidget(inset_divider())
+            cv.addWidget(row)
+        self.body.addWidget(card)
+        self.body.addSpacing(16)
+
+    def _refresh_extensions(self):
+        try:
+            scroll_pos = self.scroll.verticalScrollBar().value()
+            clear_layout(self.body)
+            exts = self.manager.all()
+            enabled = sum(1 for e in exts if e.get("enabled", True))
+            self.set_subtitle(
+                f"{len(exts)} extension{'s' if len(exts) != 1 else ''} · {enabled} enabled"
+                f"  ·  {self.blocker.rule_count:,} ad-block rules"
+                f"  ·  {self.blocker.cosmetic_rule_count} cosmetic rules"
+            )
+
+            # ---- installed extensions
+            if not exts:
+                card = QFrame()
+                card.setObjectName("Card")
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(0, 0, 0, 0)
+                cl.addWidget(
+                    empty_state(
+                        "puzzle",
+                        "No custom extensions yet",
+                        "Install a userscript, stylesheet or JSON tweak with the buttons above — "
+                        "or paste one in and BunbunGo injects it only on matching sites.",
+                        "accent_soft",
+                        "yellow",
+                    )
+                )
+                new_row = QWidget()
+                nrl = QHBoxLayout(new_row)
+                nrl.setContentsMargins(20, 0, 20, 14)
+                nrl.addStretch(1)
+                sample_btn = make_button("Install example: hide YouTube Shorts", "soft", "sparkle", "accent")
+                sample_btn.clicked.connect(self._install_youtube_example)
+                nrl.addWidget(sample_btn)
+                nrl.addStretch(1)
+                cl.addWidget(new_row)
+                self.body.addWidget(card)
+                self.body.addSpacing(16)
+            else:
+                card = QFrame()
+                card.setObjectName("Card")
+                cv = QVBoxLayout(card)
+                cv.setContentsMargins(0, 4, 0, 4)
+                cv.setSpacing(0)
+                for i, ext in enumerate(exts):
+                    if i > 0:
+                        cv.addWidget(inset_divider())
+                    cv.addWidget(ExtensionRow(ext, self))
+                self.body.addWidget(card)
+                self.body.addSpacing(16)
+
+            # ---- ad blocker
+            ad_toggle = ToggleSwitch(bool(self.store.get("ad_blocker", True)))
+            ad_toggle.toggled.connect(lambda v: self.store.set("ad_blocker", bool(v)))
+            row_ad = SettingRow(
+                "Ad blocker",
+                f"Block ads and trackers on every site. {self.blocker.rule_count:,} network rules loaded "
+                f"from {', '.join(self.blocker.sources) or 'no lists'}.",
+                ad_toggle,
+            )
+
+            cosmetic_toggle = ToggleSwitch(bool(self.store.get("cosmetic_filtering", True)))
+            cosmetic_toggle.toggled.connect(lambda v: self.store.set("cosmetic_filtering", bool(v)))
+            row_cosmetic = SettingRow(
+                "Hide ad elements",
+                f"Cosmetic rules hide sponsor cards, banners and blank ad slots. {self.blocker.cosmetic_rule_count} cosmetic rules loaded.",
+                cosmetic_toggle,
+            )
+
+            stats = QLabel(f"{self.blocker.blocked_count:,} blocked this session")
+            stats.setObjectName("StatusText")
+            reset_btn = make_button("Reset", "ghost", "reload", "text_muted")
+            reset_btn.clicked.connect(self._reset_blocked)
+            reload_btn = make_button("Reload lists", "soft", "reload", "accent")
+            reload_btn.clicked.connect(self._reload_filters)
+            stat_box = QWidget()
+            sbl = QHBoxLayout(stat_box)
+            sbl.setContentsMargins(0, 0, 0, 0)
+            sbl.setSpacing(8)
+            sbl.addWidget(stats)
+            sbl.addWidget(reset_btn)
+            sbl.addWidget(reload_btn)
+            row_stats = SettingRow(
+                "Blocking stats",
+                "Counts reset when BunbunGo quits. The shield button shows how many requests were blocked on the current page.",
+                stat_box,
+            )
+
+            open_filters_btn = make_button("Open filters folder", "soft", "folder", "accent")
+            open_filters_btn.clicked.connect(self._open_filters_folder)
+            folder = os.path.abspath(self.blocker.custom_dir)
+            row_filters = SettingRow(
+                "Your own filter lists",
+                f"Drop Adblock-style .txt or .list files into {folder}, then press Reload lists. "
+                "Exceptions (@@), element hiding (##) and common options are supported.",
+                open_filters_btn,
+            )
+
+            self._section("Ad blocker & filter lists", [row_ad, row_cosmetic, row_stats, row_filters])
+
+            # ---- help
+            help_card = QFrame()
+            help_card.setObjectName("Card")
+            hv = QVBoxLayout(help_card)
+            hv.setContentsMargins(20, 16, 20, 16)
+            hv.setSpacing(6)
+            for heading, text in (
+                ("Userscripts (.user.js)", "Standard ==UserScript== metadata with @name, @match, @include and @exclude is understood. Runs automatically on matching sites."),
+                ("Stylesheets (.css)", "A stylesheet without JSON metadata applies to all sites. Wrap it in a JSON extension to limit it with matches."),
+                ("JSON tweaks", "A JSON object with name, matches, optional exclude, css and js fields. Matching happens inside the page, so extensions cost nothing when inactive."),
+            ):
+                h = QLabel(heading)
+                h.setObjectName("SettingTitle")
+                d = QLabel(text)
+                d.setObjectName("SettingDesc")
+                d.setWordWrap(True)
+                hv.addWidget(h)
+                hv.addWidget(d)
+                hv.addSpacing(4)
+            sample = QLabel(_EXT_TEMPLATE)
+            sample.setObjectName("StatusText")
+            sample.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            sample.setWordWrap(True)
+            hv.addWidget(sample)
+            self.body.addWidget(help_card)
+            self.body.addSpacing(16)
+            self.body.addStretch(1)
+            QTimer.singleShot(0, lambda: self._restore_scroll(scroll_pos))
+        except RuntimeError:
+            pass
+
+    def _restore_scroll(self, value):
+        try:
+            self.scroll.verticalScrollBar().setValue(value)
+        except RuntimeError:
+            pass
+
+    # ---- installing
+    def _install_from_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self.window(),
+            "Install extension",
+            os.path.expanduser("~"),
+            "Extensions (*.json *.user.js *.js *.css *.txt);;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            ext = self.manager.install_file(path)
+            self._after_install(ext)
+        except Exception as exc:
+            self.browser.toast(f"Could not install file: {exc}")
+
+    def _paste_code(self):
+        text = InstallDialog.get_text(
+            self.window(),
+            "Paste extension code",
+            "Paste a .user.js userscript, a CSS stylesheet or a BunbunGo JSON extension. "
+            "The template below is valid JSON — edit it and press Install.",
+            _EXT_TEMPLATE,
+            "Install",
+            multiline=True,
+            placeholder="Paste JSON, userscript or CSS…",
+        )
+        if not text:
+            return
+        try:
+            ext = self.manager.install_text(text, filename=_guess_extension_filename(text))
+            self._after_install(ext)
+        except Exception as exc:
+            self.browser.toast(f"Could not install: {exc}")
+
+    def _install_from_url(self):
+        url = InstallDialog.get_text(
+            self.window(),
+            "Install from URL",
+            "Paste a direct link to a .user.js, .css or extension .json file.",
+            "",
+            "Fetch",
+            multiline=False,
+            placeholder="https://example.com/userscript.user.js",
+        )
+        if not url:
+            return
+        if "://" not in url:
+            url = "https://" + url
+        qurl = QUrl(url)
+        if not qurl.isValid() or not qurl.host():
+            self.browser.toast("That address doesn't look right")
+            return
+        if self._nam is None:
+            self._nam = QNetworkAccessManager(self)
+        req = QNetworkRequest(qurl)
+        try:
+            req.setAttribute(
+                QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy,
+            )
+        except Exception:
+            pass
+        self.browser.toast(f"Fetching {qurl.host()}…")
+        reply = self._nam.get(req)
+        self._pending_reply = reply
+        reply.finished.connect(lambda r=reply: self._url_finished(r))
+
+    def _url_finished(self, reply):
+        try:
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                self.browser.toast(f"Download failed: {reply.errorString()}")
+                return
+            data = bytes(reply.readAll())
+            if len(data) > 1024 * 1024:
+                self.browser.toast("Extension file is too large (limit 1 MB)")
+                return
+            text = data.decode("utf-8", "replace")
+            name = os.path.basename(reply.url().path()) or "extension.txt"
+            ext = self.manager.install_text(text, filename=name)
+            self._after_install(ext)
+        except Exception as exc:
+            self.browser.toast(f"Could not install extension: {exc}")
+        finally:
+            try:
+                reply.deleteLater()
+            except RuntimeError:
+                pass
+            self._pending_reply = None
+
+    def _after_install(self, ext):
+        name = (ext or {}).get("name") or "extension"
+        self.browser.toast(f"Installed {name} — matching pages use it on next load")
+        self._queue_refresh()
+
+    def _install_youtube_example(self):
+        data = {
+            "name": "Clean YouTube — hide Shorts",
+            "version": "1.0",
+            "description": "Hides YouTube Shorts shelves, buttons and recommendation clutter.",
+            "matches": ["youtube.com"],
+            "css": (
+                "ytd-reel-shelf-renderer,\n"
+                "ytd-rich-shelf-renderer[is-shorts],\n"
+                "ytd-guide-entry-renderer:has(a[title=\"Shorts\"]),\n"
+                "ytd-mini-guide-entry-renderer[aria-label=\"Shorts\"],\n"
+                "ytd-video-renderer:has(a[href*=\"/shorts/\"]),\n"
+                "ytd-rich-item-renderer:has(a[href*=\"/shorts/\"]) {\n"
+                "  display: none !important;\n"
+                "}\n"
+            ),
+        }
+        try:
+            ext = self.manager.install_text(json.dumps(data), filename="clean-youtube.json")
+            self._after_install(ext)
+        except Exception as exc:
+            self.browser.toast(f"Could not install example: {exc}")
+
+    # ---- actions
+    def _toggle_extension(self, ext_id, enabled):
+        ext = self.manager.get(ext_id)
+        self.manager.set_enabled(ext_id, enabled)
+        if ext is not None:
+            self.browser.toast(f"{ext.get('name') or 'Extension'} {'enabled' if enabled else 'disabled'}")
+
+    def _remove_extension(self, ext_id):
+        ext = self.manager.get(ext_id)
+        if ext is None:
+            return
+        name = ext.get("name") or "this extension"
+        if not ConfirmDialog.ask(
+            self.window(),
+            "Remove extension?",
+            f"Remove “{name}”? Its CSS and JavaScript will stop being injected.",
+            "Remove",
+            danger=True,
+        ):
+            return
+        self.manager.remove(ext_id)
+        self.browser.toast(f"Removed {name}")
+
+    def _reset_blocked(self):
+        self.blocker.reset_counts()
+        self.browser.refresh_shield()
+        self._queue_refresh()
+        self.browser.toast("Blocked counter reset")
+
+    def _reload_filters(self):
+        count = self.blocker.reload()
+        self.browser.refresh_shield()
+        self._queue_refresh()
+        self.browser.toast(f"Filter lists reloaded — {count:,} rules")
+
+    def _open_filters_folder(self):
+        try:
+            os.makedirs(self.blocker.custom_dir, exist_ok=True)
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(self.blocker.custom_dir)))
 
 
 # ================================================================== settings
@@ -1000,9 +1561,59 @@ class SettingsPage(ScrollPage):
         discard_sel = SelectButton(discard_opts, str(int(self.store.get("discard_seconds", 120))), min_width=140)
         discard_sel.valueChanged.connect(lambda v: self.store.set("discard_seconds", int(v)))
         self._sync["discard_seconds"] = lambda v: discard_sel.set_value(str(int(v)))
-        row_discard = SettingRow("Release inactive tabs after", "A discarded tab reloads automatically when you return to it.", discard_sel)
+        row_discard = SettingRow("Release inactive tabs after", "A sleeping tab unloads its page to free memory and reloads automatically when you return to it.", discard_sel)
 
-        self._section("Performance", [row_msaver, row_discard])
+        free_btn = make_button("Free memory", "soft", "bolt", "accent")
+        free_btn.clicked.connect(lambda: self.browser.free_memory_now(toast=True))
+        row_free_mem = SettingRow("Free memory now", "Put every background tab to sleep immediately and release its renderer process.", free_btn)
+
+        self._section("Performance", [row_msaver, row_discard, row_free_mem])
+
+        # ---- downloads
+        folder = os.path.abspath(os.path.expanduser(self.store.get("download_dir") or "~/Downloads"))
+        choose_dir_btn = make_button("Choose folder…", "soft", "folder", "accent")
+        choose_dir_btn.clicked.connect(self._choose_download_dir)
+        row_download_dir = SettingRow("Downloads folder", f"Files are saved to {folder}", choose_dir_btn)
+        self._download_dir_row = row_download_dir
+
+        self._section("Downloads", [row_download_dir])
+
+        # ---- ad blocker & extensions
+        adblock = ToggleSwitch(bool(self.store.get("ad_blocker", True)))
+        adblock.toggled.connect(lambda v: self.store.set("ad_blocker", bool(v)))
+        self._sync["ad_blocker"] = lambda v: adblock.set_checked_silent(bool(v))
+        row_adblock = SettingRow("Ad blocker", "Block ads and trackers on every site using the built-in filter list plus your own lists.", adblock)
+
+        cosmetic = ToggleSwitch(bool(self.store.get("cosmetic_filtering", True)))
+        cosmetic.toggled.connect(lambda v: self.store.set("cosmetic_filtering", bool(v)))
+        self._sync["cosmetic_filtering"] = lambda v: cosmetic.set_checked_silent(bool(v))
+        row_cosmetic = SettingRow("Hide ad elements", "Apply cosmetic rules that hide leftover ad placeholders, banners and sponsored cards.", cosmetic)
+
+        self._blocked_label = QLabel("")
+        self._blocked_label.setObjectName("StatusText")
+        reset_blocked_btn = make_button("Reset", "ghost", "reload", "text_muted")
+        reset_blocked_btn.clicked.connect(self._reset_blocked)
+        block_box = QWidget()
+        bl = QHBoxLayout(block_box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(8)
+        bl.addWidget(self._blocked_label)
+        bl.addWidget(reset_blocked_btn)
+        row_blocked = SettingRow("Blocked this session", "Requests stopped since BunbunGo started. The shield button shows the count for each page.", block_box)
+
+        self._ext_summary = QLabel("")
+        self._ext_summary.setObjectName("StatusText")
+        manage_ext_btn = make_button("Manage extensions", "soft", "puzzle", "yellow")
+        manage_ext_btn.clicked.connect(lambda: self.browser.open_internal("extensions"))
+        ext_box = QWidget()
+        el = QHBoxLayout(ext_box)
+        el.setContentsMargins(0, 0, 0, 0)
+        el.setSpacing(8)
+        el.addWidget(self._ext_summary)
+        el.addWidget(manage_ext_btn)
+        row_ext = SettingRow("Extensions & filters", "Add custom userscripts, stylesheets or JSON tweaks — a tiny native alternative to heavy extensions.", ext_box)
+
+        self._section("Ad blocker & extensions", [row_adblock, row_cosmetic, row_blocked, row_ext])
 
         # ---- privacy
         clear_hist_btn = make_button("Clear history", "danger", "trash", "red")
@@ -1030,6 +1641,7 @@ class SettingsPage(ScrollPage):
         row_default = SettingRow("Default browser", "Open links from other apps in BunbunGo.", default_btn)
 
         self._section("Privacy & data", [row_clear_hist, row_clear_cookies, row_import, row_default])
+        self._refresh_extensions()
         self.body.addStretch(1)
 
     def _build_about(self):
@@ -1043,7 +1655,7 @@ class SettingsPage(ScrollPage):
         icon.setPixmap(asset_pixmap("icon.png", 84, dpr=2.0))
         icon.setStyleSheet("background: transparent;")
         lay.addWidget(icon, 0, Qt.AlignmentFlag.AlignHCenter)
-        title = QLabel("BunbunGo 2.0")
+        title = QLabel("BunbunGo 3.0")
         title.setObjectName("PageTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addSpacing(4)
@@ -1057,13 +1669,17 @@ class SettingsPage(ScrollPage):
         chips = QHBoxLayout()
         chips.setSpacing(8)
         chips.addStretch(1)
-        for text in ("Qt WebEngine", "Native UI", "Memory Saver"):
+        for text in ("Qt WebEngine", "Ad blocker", "Extensions", "Split view", "Memory Saver"):
             chip = QLabel(text)
             chip.setObjectName("Pill")
             chips.addWidget(chip)
         chips.addStretch(1)
         lay.addLayout(chips)
-        ver = QLabel(f"Version 2.0.1  ·  Qt {QT_VERSION_STR}  ·  PyQt {PYQT_VERSION_STR}")
+        try:
+            from bunbungo import APP_VERSION as _APP_VERSION
+        except Exception:
+            _APP_VERSION = "3.0.0"
+        ver = QLabel(f"Version {_APP_VERSION}  ·  Qt {QT_VERSION_STR}  ·  PyQt {PYQT_VERSION_STR}")
         ver.setObjectName("StatusText")
         ver.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addSpacing(4)
@@ -1071,6 +1687,51 @@ class SettingsPage(ScrollPage):
         self.body.addWidget(card)
 
     # ---- handlers
+    def _refresh_extensions(self):
+        try:
+            ctx = self.browser.context
+            exts = ctx.extensions
+            enabled = exts.enabled_count()
+            total = exts.count()
+            count_text = f"{enabled} of {total} on" if total else "None installed"
+            if hasattr(self, "_ext_summary") and self._ext_summary is not None:
+                self._ext_summary.setText(count_text)
+            blocker = ctx.blocker
+            if hasattr(self, "_blocked_label") and self._blocked_label is not None:
+                n = blocker.blocked_count
+                self._blocked_label.setText(
+                    f"{n:,} blocked  ·  {blocker.rule_count:,} network rules  ·  {blocker.cosmetic_rule_count} cosmetic"
+                )
+        except RuntimeError:
+            pass
+
+    def _reset_blocked(self):
+        try:
+            self.browser.context.blocker.reset_counts()
+        except Exception:
+            pass
+        self._refresh_extensions()
+        self.browser.refresh_shield()
+        self.browser.toast("Blocked counter reset")
+
+    def _choose_download_dir(self):
+        current = os.path.abspath(os.path.expanduser(self.store.get("download_dir") or "~/Downloads"))
+        try:
+            os.makedirs(current, exist_ok=True)
+        except OSError:
+            pass
+        path = QFileDialog.getExistingDirectory(self.window(), "Choose downloads folder", current)
+        if not path:
+            return
+        self.store.set("download_dir", path)
+        row = getattr(self, "_download_dir_row", None)
+        if row is not None:
+            try:
+                row.desc_label.setText(f"Files are saved to {path}")
+            except RuntimeError:
+                pass
+        self.browser.toast("Downloads folder updated")
+
     def _on_setting_changed(self, key, value):
         fn = self._sync.get(key)
         if fn is not None:
@@ -1078,6 +1739,8 @@ class SettingsPage(ScrollPage):
                 fn(value)
             except Exception:
                 pass
+        if key in ("ad_blocker", "cosmetic_filtering"):
+            self._refresh_extensions()
 
     def _clear_history(self):
         if not self.store.history:
@@ -1132,7 +1795,7 @@ class AboutPage(ScrollPage):
         try:
             from bunbungo import APP_VERSION
         except Exception:
-            APP_VERSION = "2.0.1"
+            APP_VERSION = "3.0.0"
         super().__init__(browser, "About BunbunGo", f"Version {APP_VERSION}  ·  hop lightly across the web", "heart", "pink_soft", "pink")
 
         card = QFrame()
@@ -1159,7 +1822,7 @@ class AboutPage(ScrollPage):
         chips = QHBoxLayout()
         chips.setSpacing(8)
         chips.addStretch(1)
-        for text in ("Qt WebEngine", "Native UI", "Memory Saver", "Private windows"):
+        for text in ("Qt WebEngine", "Native UI", "Ad blocker", "Extensions", "Split view", "Memory Saver", "Private windows"):
             chip = QLabel(text)
             chip.setObjectName("Pill")
             chips.addWidget(chip)
@@ -1237,9 +1900,13 @@ class AboutPage(ScrollPage):
 
         section("Why BunbunGo", [
             feature_row("bunbungo", "Native, hand-crafted interface", "Every button, icon and page is painted natively by Qt — no web-based UI, no bloat."),
-            feature_row("sparkle", "Gentle on memory", "Background tabs are frozen, then released. Empty new tabs use no renderer process at all."),
+            feature_row("sparkle", "Truly gentle on memory", "Background tabs are frozen, then unloaded completely — their renderer is released and the tab wakes automatically when you return. Empty new tabs use no renderer at all."),
+            feature_row("shield", "Ad blocker built in", "A compact filter engine blocks ads and trackers, with cosmetic element hiding and support for your own filter lists."),
+            feature_row("puzzle", "Custom extensions", "Lightweight userscripts, stylesheets and JSON tweaks with per-site matching — no heavy extension runtime."),
+            feature_row("split", "Split view", "See two tabs side by side, click either pane to make it active, and keep both awake while they are visible."),
+            feature_row("smile", "Emoji & RTL friendly", "A native emoji picker, copy/paste everywhere and full support for Persian and other right-to-left text."),
             feature_row("private", "Private by design", "History, bookmarks and settings live only in your home folder. Nothing is uploaded."),
-            feature_row("shield", "Private windows", "Browse without leaving traces — cookies and cache stay in memory and vanish on close."),
+            feature_row("private", "Private windows", "Browse without leaving traces — cookies and cache stay in memory and vanish on close."),
         ])
 
         try:

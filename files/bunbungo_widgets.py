@@ -1,5 +1,7 @@
 """Custom widgets for BunbunGo's modern UI."""
 import math
+import re
+import time
 
 from PyQt6.QtCore import (
     QEasingCurve,
@@ -34,6 +36,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -41,6 +44,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStyle,
     QStyledItemDelegate,
@@ -51,6 +55,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from bunbungo_emoji import ALL_EMOJIS, CATEGORY_BY_NAME, GROUPS, emoji_name, search_emojis
 from bunbungo_icons import asset_pixmap, icon_pixmap, make_icon, paint_icon, spinner_icon
 
 _THEME = None
@@ -761,6 +766,16 @@ class ProgressLine(QWidget):
 
 
 # --------------------------------------------------------------- suggestion popup
+_SUGGESTION_ROW = 50
+
+_SUGGESTION_STYLES = {
+    "search": ("search", "accent", "accent_soft", "Search", False),
+    "bookmark": ("bookmark_filled", "pink", "pink_soft", "Bookmark", True),
+    "history": ("history", "text_muted", "surface_alt", "History", False),
+    "url": ("globe", "green", "green_soft", "Open", False),
+}
+
+
 class SuggestionDelegate(QStyledItemDelegate):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -775,7 +790,7 @@ class SuggestionDelegate(QStyledItemDelegate):
             pass
 
     def sizeHint(self, option, index):
-        return QSize(200, 48)
+        return QSize(200, _SUGGESTION_ROW)
 
     def paint(self, painter, option, index):
         t = theme()
@@ -786,34 +801,65 @@ class SuggestionDelegate(QStyledItemDelegate):
         rect = option.rect
         hovered = bool(option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver))
         if hovered:
-            bg = t.color("accent_soft")
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(bg)
-            p.drawRoundedRect(QRectF(rect.adjusted(5, 2, -5, -2)), 9, 9)
+            p.setBrush(t.color("accent_soft"))
+            p.drawRoundedRect(QRectF(rect.adjusted(5, 2, -5, -2)), 10, 10)
         kind = data.get("kind", "search")
-        if kind == "search":
-            icon_name, icon_col = "search", t.color("accent")
-        elif kind == "bookmark":
-            icon_name, icon_col = "bookmark_filled", t.color("pink")
-        else:
-            icon_name, icon_col = "history", t.color("text_muted")
-        paint_icon(p, icon_name, QRectF(rect.left() + 14, rect.top() + 15, 17, 17), icon_col, filled=(kind == "bookmark"))
+        icon_name, fg_role, bg_role, default_tag, filled = _SUGGESTION_STYLES.get(
+            kind, _SUGGESTION_STYLES["history"]
+        )
+        # Soft rounded icon badge
+        badge = QRectF(rect.left() + 12, rect.top() + (_SUGGESTION_ROW - 30) / 2.0, 30, 30)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(t.color(bg_role))
+        p.drawRoundedRect(badge, 9, 9)
+        paint_icon(
+            p,
+            icon_name,
+            QRectF(badge.left() + 7, badge.top() + 7, 16, 16),
+            t.color(fg_role),
+            filled=filled,
+        )
+        # Right-hand tag pill
+        tag = data.get("tag") or default_tag
+        f_tag = QFont(option.font)
+        f_tag.setPixelSize(10)
+        f_tag.setWeight(QFont.Weight.DemiBold)
+        tag_w = QFontMetrics(f_tag).horizontalAdvance(tag) + 16
+        tag_h = 20
+        tag_x = rect.right() - 12 - tag_w
+        tag_rect = QRectF(tag_x, rect.top() + (_SUGGESTION_ROW - tag_h) / 2.0, tag_w, tag_h)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(t.color(bg_role))
+        p.drawRoundedRect(tag_rect, tag_h / 2.0, tag_h / 2.0)
+        p.setFont(f_tag)
+        p.setPen(t.color(fg_role))
+        p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag)
+        # Title + subtitle
+        x = rect.left() + 52
+        w = max(20.0, tag_x - 8 - x)
         title = data.get("title", "")
         subtitle = data.get("subtitle", "")
-        x = rect.left() + 42
-        w = rect.width() - 56
         f1 = QFont(option.font)
         f1.setPixelSize(13)
         f1.setWeight(QFont.Weight.Medium)
         p.setFont(f1)
         p.setPen(t.color("text"))
-        p.drawText(QRectF(x, rect.top() + 5, w, 20), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elide(title, f1, w))
+        p.drawText(
+            QRectF(x, rect.top() + 5, w, 21),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            elide(title, f1, w),
+        )
         if subtitle:
             f2 = QFont(option.font)
             f2.setPixelSize(11)
             p.setFont(f2)
             p.setPen(t.color("text_muted"))
-            p.drawText(QRectF(x, rect.top() + 23, w, 18), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elide(subtitle, f2, w))
+            p.drawText(
+                QRectF(x, rect.top() + 25, w, 18),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                elide(subtitle, f2, w),
+            )
         p.restore()
 
 
@@ -863,14 +909,14 @@ class SuggestionPopup(QFrame):
         for data in items:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, data)
-            item.setSizeHint(QSize(200, 48))
+            item.setSizeHint(QSize(200, _SUGGESTION_ROW))
             self.list.addItem(item)
         if not items:
             self.hide_popup()
             return
-        width = max(320, global_rect.width())
+        width = max(340, global_rect.width())
         rows = min(len(items), 7)
-        height = rows * 48 + 14
+        height = rows * _SUGGESTION_ROW + 14
         self.setFixedWidth(width)
         self.setFixedHeight(height)
         self.setMask(rounded_mask(width, height, 12))
@@ -916,6 +962,119 @@ class AddressInput(QLineEdit):
         self.focusOut.emit()
 
 
+def _looks_like_address(text):
+    if not text or any(ch.isspace() for ch in text):
+        return False
+    low = text.lower()
+    if low.startswith(("bunbungo://", "feather://", "about:", "file://", "view-source:", "data:", "ftp://")):
+        return True
+    if re.match(r"^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0)(:\d+)?([/?#].*)?$", text, re.I):
+        return True
+    host = re.split(r"[/?#]", text, maxsplit=1)[0]
+    if ":" in host:
+        host = host.split(":", 1)[0]
+    return "." in host and not host.startswith(".") and not host.endswith(".") and len(host) >= 3
+
+
+def _suggestion_score(query, title, url, boost=0.0):
+    q = query.lower().strip()
+    if not q:
+        return 0.0
+    best = 0.0
+    title_l = (title or "").lower()
+    for text, base in ((title_l, 3.0), ((url or "").lower(), 2.0)):
+        idx = text.find(q)
+        if idx < 0:
+            continue
+        if idx == 0:
+            rel = 4.0
+        elif text[idx - 1] in " -_/.:?&=#@":
+            rel = 3.0
+        else:
+            rel = 1.5
+        best = max(best, rel * base)
+    if best and title_l == q:
+        best += 1.5
+    return best + boost if best else 0.0
+
+
+def build_suggestions(store, text, limit=8):
+    """Ranked, pretty address-bar suggestions: open/search, bookmarks, history."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    engine = store.search_engine_name()
+    search_item = {
+        "kind": "search",
+        "query": text,
+        "title": text,
+        "subtitle": f"Search with {engine}",
+        "tag": "Search",
+    }
+    items = []
+    if _looks_like_address(text):
+        try:
+            target = store.to_url(text)
+        except Exception:
+            target = None
+        if target is not None and target.isValid() and not target.isEmpty():
+            items.append(
+                {
+                    "kind": "url",
+                    "url": target.toString(),
+                    "title": text,
+                    "subtitle": "Open address",
+                    "tag": "Open",
+                }
+            )
+    items.append(search_item)
+
+    now = time.time()
+    candidates = {}
+    for b in store.bookmarks:
+        url = b.get("url") or ""
+        if not url:
+            continue
+        title = b.get("title") or store._title_from_url(url)
+        score = _suggestion_score(text, title, url, boost=2.2)
+        if score > 0:
+            candidates[url] = {"url": url, "title": title, "score": score, "bookmark": True}
+    for h in store.history[:600]:
+        url = h.get("url") or ""
+        if not url:
+            continue
+        existing = candidates.get(url)
+        if existing is not None and existing["bookmark"]:
+            continue
+        title = h.get("title") or store._title_from_url(url)
+        ts = h.get("ts") or 0
+        age_days = max(0.0, (now - ts) / 86400.0) if ts else 30.0
+        recency = 1.4 * math.exp(-age_days / 21.0)
+        score = _suggestion_score(text, title, url, boost=recency)
+        if score <= 0:
+            continue
+        if existing is None or score > existing["score"]:
+            candidates[url] = {"url": url, "title": title, "score": score, "bookmark": False}
+
+    ranked = sorted(
+        candidates.values(),
+        key=lambda c: (c["score"], 1 if c["bookmark"] else 0),
+        reverse=True,
+    )
+    room = max(0, limit - len(items))
+    for c in ranked[:room]:
+        items.append(
+            {
+                "kind": "bookmark" if c["bookmark"] else "history",
+                "url": c["url"],
+                "title": c["title"],
+                "subtitle": store.pretty_url(c["url"]),
+                "tag": "Bookmark" if c["bookmark"] else "History",
+            }
+        )
+    return items[:limit]
+
+
 class AddressBar(QFrame):
     submitted = pyqtSignal(str)
     bookmarkToggled = pyqtSignal(str)
@@ -947,11 +1106,15 @@ class AddressBar(QFrame):
         self.zoom_chip.setToolTip("Reset zoom")
         self.zoom_chip.clicked.connect(self.zoomResetRequested.emit)
         self.zoom_chip.hide()
+        self.paste_btn = IconButton("clipboard", "Paste (Ctrl+V)", size=26, icon_size=14, color_role="text_muted")
+        self.paste_btn.clicked.connect(self._paste_clicked)
+        self.paste_btn.hide()
         self.star = IconButton("star", "Bookmark this page (Ctrl+D)", size=28, icon_size=17, color_role="muted", color_role_hover="pink")
         self.star.clicked.connect(lambda: self.bookmarkToggled.emit(self._full_url))
 
         layout.addWidget(self.security)
         layout.addWidget(self.input, 1)
+        layout.addWidget(self.paste_btn)
         layout.addWidget(self.zoom_chip)
         layout.addWidget(self.star)
 
@@ -967,6 +1130,10 @@ class AddressBar(QFrame):
         self.input.focusIn.connect(self._begin_edit)
         self.input.focusOut.connect(self._on_focus_out)
         self.input.installEventFilter(self)
+        try:
+            QApplication.clipboard().dataChanged.connect(self._update_paste_button)
+        except Exception:
+            pass
         theme().changed.connect(self._refresh_style)
 
     def _refresh_style(self):
@@ -975,8 +1142,77 @@ class AddressBar(QFrame):
     def _set_focused_prop(self, focused):
         self.setProperty("focused", "true" if focused else "false")
         repolish(self)
+        self._update_paste_button()
+
+    def _clipboard_has_text(self):
+        try:
+            return bool(QApplication.clipboard().text().strip())
+        except Exception:
+            return False
+
+    def _update_paste_button(self, *args):
+        show = bool(self._editing and self._clipboard_has_text())
+        if self.paste_btn.isVisible() != show:
+            self.paste_btn.setVisible(show)
+
+    def _paste_clicked(self):
+        if not self._editing:
+            self.input.setFocus()
+            self._begin_edit()
+        self.input.paste()
+        self._show_suggestions(self.input.text())
+        self.input.setFocus()
+
+    def _paste_and_go(self):
+        try:
+            text = QApplication.clipboard().text()
+        except Exception:
+            text = ""
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            return
+        self.input.setText(lines[0])
+        self._submit()
+
+    def _show_input_menu(self, global_pos):
+        t = theme()
+        muted = t.color("text_muted")
+        faint = t.color("text_faint")
+        has_sel = self.input.hasSelectedText()
+        clip = self._clipboard_has_text()
+        menu = QMenu(self)
+
+        def add(text, icon_name, slot, enabled=True, role=None):
+            act = menu.addAction(
+                make_icon(icon_name, t.color(role) if role else (muted if enabled else faint), 15), text
+            )
+            act.setEnabled(bool(enabled))
+            if enabled:
+                act.triggered.connect(lambda checked=False: slot())
+            return act
+
+        add("Undo", "back", self.input.undo, self.input.isUndoAvailable())
+        add("Redo", "forward", self.input.redo, self.input.isRedoAvailable())
+        menu.addSeparator()
+        add("Cut", "copy", self.input.cut, has_sel and not self.input.isReadOnly())
+        add("Copy", "copy", self.input.copy, has_sel)
+        add("Paste", "clipboard", self.input.paste, clip and not self.input.isReadOnly())
+        add("Paste and go", "arrow_right", self._paste_and_go, clip, role="accent")
+        menu.addSeparator()
+        add("Select all", "check", self.input.selectAll, bool(self.input.text()))
+        menu.addSeparator()
+        add(
+            "Copy page address",
+            "external",
+            lambda: QApplication.clipboard().setText(self._full_url),
+            bool(self._full_url),
+        )
+        menu.exec(global_pos)
 
     def eventFilter(self, obj, event):
+        if obj is self.input and event.type() == QEvent.Type.ContextMenu:
+            self._show_input_menu(event.globalPos())
+            return True
         if obj is self.input and event.type() == QEvent.Type.KeyPress:
             if self._popup.isVisible():
                 key = event.key()
@@ -1065,46 +1301,7 @@ class AddressBar(QFrame):
         self._show_suggestions(text)
 
     def _build_suggestions(self, text):
-        text = text.strip()
-        if not text:
-            return []
-        engine = self.store.search_engine_name()
-        items = [{
-            "kind": "search",
-            "query": text,
-            "title": f'Search for “{text}”',
-            "subtitle": f'Search with {engine}',
-        }]
-        low = text.lower()
-        seen = set()
-        # bookmarks first, then history
-        for b in self.store.bookmarks:
-            if len(items) >= 8:
-                break
-            if low in b.get("title", "").lower() or low in b["url"].lower():
-                if b["url"] in seen:
-                    continue
-                seen.add(b["url"])
-                items.append({
-                    "kind": "bookmark",
-                    "url": b["url"],
-                    "title": b.get("title") or b["url"],
-                    "subtitle": self.store.pretty_url(b["url"]),
-                })
-        for h in self.store.history:
-            if len(items) >= 8:
-                break
-            if h["url"] in seen:
-                continue
-            if low in h.get("title", "").lower() or low in h["url"].lower():
-                seen.add(h["url"])
-                items.append({
-                    "kind": "history",
-                    "url": h["url"],
-                    "title": h.get("title") or h["url"],
-                    "subtitle": self.store.pretty_url(h["url"]),
-                })
-        return items
+        return build_suggestions(self.store, text, limit=8)
 
     def _show_suggestions(self, text):
         items = self._build_suggestions(text)
@@ -1205,6 +1402,302 @@ class AddressBar(QFrame):
 
     def security_info(self):
         return self._security_mode, self._full_url
+
+
+# ------------------------------------------------------------------ emoji
+EMOJI_FAMILIES = [
+    "Noto Color Emoji",
+    "Twitter Color Emoji",
+    "Apple Color Emoji",
+    "Segoe UI Emoji",
+    "Segoe UI Symbol",
+]
+
+
+def emoji_font(pixel_size=20, base=None):
+    """A font stack that prefers colour emoji fonts for emoji glyphs."""
+    f = QFont(base) if base is not None else QFont()
+    fams = list(EMOJI_FAMILIES)
+    base_family = f.family()
+    if base_family and base_family not in fams:
+        fams.append(base_family)
+    f.setFamilies(fams)
+    f.setPixelSize(pixel_size)
+    return f
+
+
+class EmojiButton(QAbstractButton):
+    """One emoji cell in the picker grid."""
+
+    def __init__(self, emoji, keywords="", size=38, parent=None):
+        super().__init__(parent)
+        self.emoji = emoji
+        self._hover_p = 0.0
+        self.setFixedSize(size, size)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        label = emoji_name(emoji) or (keywords.split(" ")[0] if keywords else "")
+        self.setToolTip(f"{emoji}  {label}".strip())
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(110)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim)
+        theme().changed.connect(self.update)
+
+    def _on_anim(self, value):
+        self._hover_p = float(value)
+        self.update()
+
+    def _animate(self, target):
+        self._anim.stop()
+        self._anim.setStartValue(self._hover_p)
+        self._anim.setEndValue(float(target))
+        self._anim.start()
+
+    def enterEvent(self, event):
+        self._animate(1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._animate(0.0)
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        t = theme()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        if self._hover_p > 0.01:
+            bg = t.color("surface_hover")
+            bg.setAlphaF(min(1.0, 0.95 * self._hover_p))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(r, 10, 10)
+        p.setFont(emoji_font(int(self.width() * 0.56), self.font()))
+        p.setPen(t.color("text"))
+        p.drawText(QRectF(self.rect()), Qt.AlignmentFlag.AlignCenter, self.emoji)
+        p.end()
+
+
+class EmojiCategoryTab(QAbstractButton):
+    """Glyph-only category selector for the emoji picker."""
+
+    def __init__(self, glyph, tip, parent=None):
+        super().__init__(parent)
+        self.glyph = glyph
+        self._hover = False
+        self.setCheckable(True)
+        self.setFixedSize(31, 32)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setToolTip(tip)
+        theme().changed.connect(self.update)
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        t = theme()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        if self.isChecked():
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(t.color("accent_soft"))
+            p.drawRoundedRect(r, 9, 9)
+        elif self._hover:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(t.color("surface_alt"))
+            p.drawRoundedRect(r, 9, 9)
+        p.setFont(emoji_font(16, self.font()))
+        p.setPen(t.color("text"))
+        p.drawText(QRectF(self.rect()).adjusted(0, 0, 0, -2), Qt.AlignmentFlag.AlignCenter, self.glyph)
+        if self.isChecked():
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(t.color("accent"))
+            p.drawRoundedRect(QRectF(self.width() / 2.0 - 7, self.height() - 5.0, 14, 2.4), 1.2, 1.2)
+        p.end()
+
+
+class EmojiPicker(QFrame):
+    """Native popup emoji picker with search, recents and categories."""
+
+    emojiChosen = pyqtSignal(str)
+
+    COLUMNS = 8
+
+    def __init__(self, parent=None):
+        super().__init__(
+            parent,
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint,
+        )
+        self.setObjectName("EmojiPopup")
+        self.setFixedWidth(372)
+        self.setFixedHeight(432)
+        self._recents = []
+        self._active = "Smileys"
+        self._tabs = {}
+        self._buttons = []
+        self._icon_only = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(8)
+        self.search = QLineEdit()
+        self.search.setObjectName("EmojiSearch")
+        self.search.setPlaceholderText("Search emoji…")
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedHeight(34)
+        outer.addWidget(self.search)
+
+        tab_wrap = QWidget()
+        tab_row = QHBoxLayout(tab_wrap)
+        tab_row.setContentsMargins(0, 0, 0, 0)
+        tab_row.setSpacing(2)
+        tab_row.addStretch(1)
+        for name, glyph, tip in [("Recent", "🕘", "Recently used")] + [
+            (n, g, n) for n, g, _entries in GROUPS
+        ]:
+            tab = EmojiCategoryTab(glyph, tip)
+            tab.clicked.connect(lambda checked=False, n=name: self._select_category(n))
+            self._tabs[name] = tab
+            tab_row.addWidget(tab)
+        tab_row.addStretch(1)
+        outer.addWidget(tab_wrap)
+
+        line = QFrame()
+        line.setObjectName("Divider")
+        line.setFixedHeight(1)
+        outer.addWidget(line)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.scroll.viewport().setAutoFillBackground(False)
+        self.grid_host = QWidget()
+        self.grid_host.setStyleSheet("background: transparent;")
+        self.grid = QGridLayout(self.grid_host)
+        self.grid.setContentsMargins(2, 2, 2, 2)
+        self.grid.setHorizontalSpacing(2)
+        self.grid.setVerticalSpacing(2)
+        self.scroll.setWidget(self.grid_host)
+        outer.addWidget(self.scroll, 1)
+
+        self.search.textChanged.connect(lambda _text: self._rebuild())
+        self._sync_tabs()
+        self._rebuild()
+
+    def _sync_tabs(self):
+        for name, tab in self._tabs.items():
+            tab.setChecked(name == self._active and not self.search.text().strip())
+
+    def _select_category(self, name):
+        self._active = name
+        if self.search.text():
+            self.search.blockSignals(True)
+            self.search.setText("")
+            self.search.blockSignals(False)
+        self._sync_tabs()
+        self._rebuild()
+
+    def set_recents(self, recents):
+        self._recents = [e for e in (recents or []) if isinstance(e, str) and e][:24]
+
+    def _rebuild(self):
+        clear_layout(self.grid)
+        self._buttons = []
+        query = self.search.text().strip()
+        if query:
+            entries = [(e, kw) for e, kw, _cat in search_emojis(query)]
+            empty_text = f"No emoji match “{query}”"
+        elif self._active == "Recent":
+            entries = [(e, emoji_name(e)) for e in self._recents]
+            empty_text = "No recently used emoji yet"
+        else:
+            _glyph, raw_entries = CATEGORY_BY_NAME.get(self._active, (None, []))
+            entries = list(raw_entries)
+            empty_text = "No emoji here"
+        if not entries:
+            lbl = QLabel(empty_text)
+            lbl.setObjectName("EmptyText")
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setMinimumHeight(150)
+            self.grid.addWidget(lbl, 0, 0, 1, self.COLUMNS, Qt.AlignmentFlag.AlignCenter)
+            return
+        for i, (emoji, keywords) in enumerate(entries):
+            btn = EmojiButton(emoji, keywords, 38)
+            btn.clicked.connect(lambda checked=False, e=emoji: self._choose(e))
+            self.grid.addWidget(btn, i // self.COLUMNS, i % self.COLUMNS, Qt.AlignmentFlag.AlignCenter)
+            self._buttons.append(btn)
+        rows = (len(entries) + self.COLUMNS - 1) // self.COLUMNS
+        self.grid.setRowStretch(rows + 1, 1)
+        self.scroll.verticalScrollBar().setValue(0)
+
+    def _choose(self, emoji):
+        self.hide()
+        self.emojiChosen.emit(emoji)
+
+    def show_picker(self, anchor, recents=None):
+        if recents is not None:
+            self.set_recents(recents)
+        self.search.blockSignals(True)
+        self.search.setText("")
+        self.search.blockSignals(False)
+        self._active = "Smileys"
+        self._sync_tabs()
+        self._rebuild()
+        self.adjustSize()
+        w, h = self.width(), self.height()
+        if isinstance(anchor, QWidget):
+            center = anchor.mapToGlobal(QPoint(anchor.width() // 2, anchor.height() // 2))
+            top_left = anchor.mapToGlobal(QPoint(0, 0))
+            below = anchor.mapToGlobal(QPoint(0, anchor.height() + 6))
+        else:
+            center = anchor
+            top_left = anchor
+            below = QPoint(anchor.x(), anchor.y() + 6)
+        screen = QApplication.screenAt(center) or QApplication.primaryScreen()
+        g = screen.availableGeometry() if screen is not None else None
+        x = top_left.x() if isinstance(anchor, QWidget) else anchor.x()
+        if isinstance(anchor, QWidget) and anchor.width() > w:
+            x = top_left.x() + 6
+        else:
+            x = center.x() - w // 2
+        y = below.y()
+        if g is not None:
+            if g is not None and anchor is not None and isinstance(anchor, QWidget):
+                if y + h > g.bottom() - 8:
+                    y = top_left.y() - h - 6
+                    if y < g.top() + 8:
+                        y = max(g.top() + 8, g.bottom() - h - 8)
+            x = max(g.left() + 6, min(x, g.right() - w - 6))
+            y = max(g.top() + 6, min(y, g.bottom() - h - 6))
+        self.move(x, y)
+        self.setMask(rounded_mask(w, h, 14))
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.search.setFocus()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+            return
+        super().keyPressEvent(event)
 
 
 # -------------------------------------------------------------------- find bar
@@ -1664,6 +2157,8 @@ class SettingRow(QWidget):
         control.setSizePolicy(control.sizePolicy().horizontalPolicy(), control.sizePolicy().verticalPolicy())
         layout.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
         self.control = control
+        self.title_label = t
+        self.desc_label = d
 
 
 def make_button(text, variant=None, icon_name=None, icon_color_role="text"):

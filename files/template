@@ -1,6 +1,6 @@
 # Template file for 'bunbungo-browser'
 pkgname=bunbungo-browser
-version=2.0.1
+version=3.0.0
 revision=1
 depends="python3 python3-PyQt6 python3-PyQt6-WebEngine qt6-webengine python3-cryptography"
 short_desc="Lightweight, native Qt WebEngine web browser"
@@ -17,7 +17,8 @@ do_install() {
 	vbin bunbungo
 	vmkdir usr/share/bunbungo
 	for f in bunbungo.py bunbungo_import.py bunbungo_theme.py bunbungo_icons.py \
-		bunbungo_store.py bunbungo_downloads.py bunbungo_widgets.py bunbungo_pages.py; do
+		bunbungo_store.py bunbungo_downloads.py bunbungo_widgets.py bunbungo_pages.py \
+		bunbungo_blocker.py bunbungo_extensions.py bunbungo_emoji.py; do
 		vinstall "$f" 644 usr/share/bunbungo
 	done
 	vcopy assets usr/share/bunbungo/assets

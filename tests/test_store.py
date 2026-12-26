@@ -42,6 +42,10 @@ class StoreTestCase(unittest.TestCase):
         self.assertEqual(s.get("discard_seconds"), 120)
         self.assertFalse(s.get("force_dark"))
         self.assertEqual(s.get("download_dir"), "~/Downloads")
+        self.assertTrue(s.get("ad_blocker"))
+        self.assertTrue(s.get("cosmetic_filtering"))
+        self.assertEqual(s.get("recent_emojis"), [])
+        self.assertEqual(s.get("last_upload_dir"), "")
         self.assertEqual(len(s.quicklinks), len(DEFAULT_QUICKLINKS))
         self.assertEqual(set(DEFAULTS), set(s._settings))
 
@@ -126,6 +130,7 @@ class StoreTestCase(unittest.TestCase):
         self.assertEqual(s.to_url("bunbungo://history").toString(), "bunbungo://history")
         self.assertEqual(s.to_url("bunbungo://bookmarks").toString(), "bunbungo://bookmarks")
         self.assertEqual(s.to_url("bunbungo://downloads").toString(), "bunbungo://downloads")
+        self.assertEqual(s.to_url("bunbungo://extensions").toString(), "bunbungo://extensions")
         self.assertEqual(s.to_url("bunbungo://about").toString(), "bunbungo://about")
 
         # Legacy Feather internal URLs keep working.
@@ -288,6 +293,50 @@ class StoreTestCase(unittest.TestCase):
         self.assertEqual(s.load_session()["active"], 0)
         s.save_session([{"title": "no url"}, {"url": "https://ok.example"}], 0)
         self.assertEqual(len(s.load_session()["tabs"]), 1)
+
+    def test_session_split_view(self):
+        s = self.store
+        tabs = [
+            {"url": "https://a.example", "title": "A"},
+            {"url": "https://b.example", "title": "B"},
+            {"url": "https://c.example", "title": "C"},
+        ]
+        s.save_session(tabs, 0, split=1)
+        sess = s.load_session()
+        self.assertEqual(sess["active"], 0)
+        self.assertEqual(sess["split"], 1)
+        # Split partner cannot be the active tab and must be in range.
+        s.save_session(tabs, 0, split=0)
+        self.assertNotIn("split", s.load_session())
+        s.save_session(tabs, 0, split=9)
+        self.assertNotIn("split", s.load_session())
+        s.save_session(tabs, 2, split=1)
+        sess = s.load_session()
+        self.assertEqual(sess["active"], 2)
+        self.assertEqual(sess["split"], 1)
+        with open(s.session_path, "w", encoding="utf-8") as f:
+            json.dump({"tabs": tabs, "active": 1, "split": 99}, f)
+        self.assertNotIn("split", s.load_session())
+
+    def test_new_settings_are_sanitized(self):
+        path = os.path.join(self.store.dir, "settings.json")
+        data = {
+            "recent_emojis": ["😀", "😂", 123, "", "🔥"] + [f"e{i}" for i in range(40)],
+            "last_upload_dir": 42,
+            "ad_blocker": "yes",
+            "cosmetic_filtering": False,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        s = Store(self.store.dir)
+        recent = s.get("recent_emojis")
+        self.assertIsInstance(recent, list)
+        self.assertEqual(recent[:3], ["😀", "😂", "🔥"])
+        self.assertEqual(len(recent), 24)
+        self.assertTrue(all(isinstance(x, str) and x for x in recent))
+        self.assertEqual(s.get("last_upload_dir"), "")
+        self.assertIs(s.get("ad_blocker"), True)  # non-bool falls back to default
+        self.assertIs(s.get("cosmetic_filtering"), False)
 
 
 class MigrationTestCase(unittest.TestCase):

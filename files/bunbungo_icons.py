@@ -384,6 +384,62 @@ def paint_icon(p, name, rect, color, filled=False, stroke=1.8):
         p.setBrush(QBrush(c))
         p.drawPath(_sparkle_path(11, 13, 7.5))
         p.drawPath(_sparkle_path(18.6, 5.6, 3.4))
+    elif name == "shield_off":
+        path = QPainterPath()
+        path.moveTo(12, 3.0)
+        path.lineTo(19.4, 6.0)
+        path.lineTo(19.4, 11.6)
+        path.quadTo(19.4, 17.6, 12, 21.0)
+        path.quadTo(4.6, 17.6, 4.6, 11.6)
+        path.lineTo(4.6, 6.0)
+        path.closeSubpath()
+        p.drawPath(path)
+        _line(p, 8.2, 8.6, 15.8, 15.8)
+    elif name == "puzzle":
+        path = QPainterPath()
+        path.moveTo(4.0, 9.2)
+        path.lineTo(7.6, 9.2)
+        path.cubicTo(7.0, 4.8, 13.4, 4.8, 12.8, 9.2)
+        path.lineTo(16.4, 9.2)
+        path.lineTo(16.4, 12.8)
+        path.cubicTo(21.0, 12.2, 21.0, 18.6, 16.4, 18.0)
+        path.lineTo(16.4, 19.8)
+        path.lineTo(4.0, 19.8)
+        path.closeSubpath()
+        p.drawPath(path)
+    elif name == "smile":
+        p.drawEllipse(QPointF(12, 12), 8.6, 8.6)
+        path = QPainterPath()
+        path.moveTo(8.0, 13.8)
+        path.quadTo(12.0, 18.2, 16.0, 13.8)
+        p.drawPath(path)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(c))
+        p.drawEllipse(QPointF(9.2, 9.8), 1.05, 1.05)
+        p.drawEllipse(QPointF(14.8, 9.8), 1.05, 1.05)
+    elif name == "split":
+        _round_rect(p, 3.4, 5.0, 7.4, 14.0, 1.9)
+        _round_rect(p, 13.2, 5.0, 7.4, 14.0, 1.9)
+    elif name == "clipboard":
+        _round_rect(p, 5.0, 5.4, 14.0, 15.0, 2.2)
+        _round_rect(p, 9.0, 3.4, 6.0, 3.8, 1.6)
+        _line(p, 8.6, 10.8, 15.4, 10.8)
+        _line(p, 8.6, 14.2, 15.4, 14.2)
+        _line(p, 8.6, 17.2, 12.6, 17.2)
+    elif name == "bolt":
+        path = QPainterPath()
+        for pt in [(13.2, 2.6), (6.0, 13.2), (11.3, 13.2), (10.4, 21.4), (18.0, 10.6), (12.6, 10.6)]:
+            if pt == (13.2, 2.6):
+                path.moveTo(*pt)
+            else:
+                path.lineTo(*pt)
+        path.closeSubpath()
+        p.setBrush(QBrush(c))
+        p.drawPath(path)
+    elif name == "upload":
+        _line(p, 12, 19.4, 12, 8.4)
+        _poly(p, [(7.5, 12.6), (12, 8.0), (16.5, 12.6)])
+        _poly(p, [(4.8, 19.6), (19.2, 19.6)])
     elif name == "dot":
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(c))

@@ -4,10 +4,11 @@
 
 | Version | Supported |
 | --- | --- |
-| 2.0.x | ✅ |
+| 3.0.x | ✅ |
+| 2.0.x | security fixes only |
 | older / unversioned snapshots | ❌ |
 
-BunbunGo 2.0 is the current release line. Security fixes land on `main` and
+BunbunGo 3.0 is the current release line. Security fixes land on `main` and
 in tagged releases.
 
 ## Reporting a vulnerability
@@ -38,8 +39,12 @@ disclosure timeline with you.
 - BunbunGo's own Python code, launcher scripts, installer/uninstaller and
   desktop files (this repository).
 - Privacy and data-handling issues: unexpected persistence in private
-  windows, history/session leaks, cookie import handling or unsafe file
-  handling.
+  windows, history/session/download leaks, cookie import handling or unsafe
+  file handling.
+- Ad-blocker and extension parsing/escape issues: filter or extension content
+  causing script execution outside its intended page scope, or crashing/
+  hanging the browser. Custom filters and extensions are user-installed local
+  files with the same trust level as browser settings.
 - Insecure defaults in the browser shell, local IPC or drag-and-drop.
 
 Out of scope for this repository, but still important:

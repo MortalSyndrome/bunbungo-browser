@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""BunbunGo 2.0 — a calm, modern, ultra-light browser built on Qt WebEngine.
+"""BunbunGo 3.0 — a calm, modern, ultra-light browser built on Qt WebEngine.
 
 Design goals:
   * Native, pastel, silky-smooth UI (custom-painted icons and widgets, no web UI)
   * The new tab page is a native widget, so empty tabs cost no renderer process
-  * Background tabs are frozen, then discarded (their memory is released)
+  * Background tabs are frozen, then truly unloaded (their renderer is released)
+  * Ad/tracker blocker, lightweight custom extensions, split view, emoji picker
   * Software rendering + capped JS heap + small disk cache
-  * Real browser features: tabs, suggestions, bookmarks, history, downloads,
-    find in page, zoom, private windows, session restore, single instance
+  * Real browser features: tabs, pretty suggestions, bookmarks, history,
+    downloads with history, find in page, zoom, private windows, session restore
 """
 import base64
 import hashlib
@@ -20,14 +21,19 @@ import time
 CHROMIUM_FLAGS = [
     "--enable-low-end-device-mode",
     "--renderer-process-limit=3",
+    "--process-per-site",
     "--in-process-gpu",
     "--aggressive-cache-discard",
     "--disable-background-networking",
+    "--disable-background-mode",
     "--disable-sync",
     "--disable-breakpad",
     "--disable-extensions",
     "--disable-component-update",
-    "--disable-features=TranslateUI,MediaRouter,OptimizationHints",
+    "--disable-domain-reliability",
+    "--disable-client-side-phishing-detection",
+    "--no-pings",
+    "--disable-features=TranslateUI,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication",
     "--js-flags=--max-old-space-size=96",
     "--disk-cache-size=52428800",
 ]
@@ -68,35 +74,44 @@ from PyQt6.QtWebEngineCore import (  # noqa: E402
     QWebEngineContextMenuRequest,
     QWebEnginePage,
     QWebEngineProfile,
+    QWebEngineScript,
     QWebEngineSettings,
 )
 from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: E402
 from PyQt6.QtWidgets import (  # noqa: E402
+    QAbstractButton,
     QApplication,
     QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QTabBar,
+    QSplitter,
     QStackedLayout,
     QStackedWidget,
+    QTabBar,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 import bunbungo_icons as icons_mod  # noqa: E402
+from bunbungo_blocker import AdBlockerInterceptor, Blocker  # noqa: E402
 from bunbungo_downloads import DownloadManager  # noqa: E402
+from bunbungo_extensions import ExtensionManager  # noqa: E402
 from bunbungo_icons import asset_path, icon_pixmap, make_icon  # noqa: E402
 from bunbungo_pages import (  # noqa: E402
     AboutPage,
     BookmarksPage,
     DownloadsPage,
+    ExtensionsPage,
     HistoryPage,
     NewTabPage,
     SettingsPage,
@@ -109,6 +124,7 @@ from bunbungo_widgets import (  # noqa: E402
     ConfirmDialog,
     DragArea,
     BunbunGoTabBar,
+    EmojiPicker,
     FindBar,
     IconButton,
     LogoButton,
@@ -118,11 +134,12 @@ from bunbungo_widgets import (  # noqa: E402
     bind_theme,
     clear_layout,
     elide,
+    repolish,
     theme,
 )
 
 APP_NAME = "BunbunGo"
-APP_VERSION = "2.0.1"
+APP_VERSION = "3.0.0"
 LifecycleState = QWebEnginePage.LifecycleState
 FREEZE_AFTER = 20  # seconds hidden before a tab is frozen
 
@@ -132,6 +149,7 @@ INTERNAL_TITLES = {
     "history": "History",
     "bookmarks": "Bookmarks",
     "downloads": "Downloads",
+    "extensions": "Extensions & filters",
     "settings": "Settings",
     "about": "About BunbunGo",
 }
@@ -140,6 +158,7 @@ INTERNAL_ICONS = {
     "history": "history",
     "bookmarks": "bookmark",
     "downloads": "download",
+    "extensions": "puzzle",
     "settings": "settings",
     "about": "heart",
 }
@@ -148,6 +167,7 @@ INTERNAL_COLORS = {
     "history": "accent",
     "bookmarks": "pink",
     "downloads": "accent",
+    "extensions": "yellow",
     "settings": "accent",
     "about": "pink",
 }
@@ -166,10 +186,23 @@ def read_pss_mb(pid):
     return 0.0
 
 
-def descendant_pids(root):
-    """All descendant PIDs of root, read from /proc."""
+def _proc_children(pid):
+    """Direct children of ``pid`` using the tiny /proc/<pid>/task/<pid>/children file."""
+    try:
+        with open(f"/proc/{pid}/task/{pid}/children", "r", encoding="ascii") as f:
+            return [int(x) for x in f.read().split() if x.isdigit()]
+    except (OSError, ValueError):
+        return None
+
+
+def _scan_descendants(root):
+    """Fallback: walk every /proc/<pid>/stat entry."""
     children = {}
-    for name in os.listdir("/proc"):
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in names:
         if not name.isdigit():
             continue
         try:
@@ -184,6 +217,27 @@ def descendant_pids(root):
         for child in children.get(stack.pop(), []):
             result.append(child)
             stack.append(child)
+    return result
+
+
+def descendant_pids(root):
+    """All descendant PIDs of root, read from /proc (fast children lookup)."""
+    kids = _proc_children(root)
+    if kids is None:
+        return _scan_descendants(root)
+    result, stack, seen = [], [root], {root}
+    cache = {root: kids}
+    while stack:
+        pid = stack.pop()
+        children = cache.get(pid)
+        if children is None:
+            children = _proc_children(pid) or []
+            cache[pid] = children
+        for child in children:
+            if child not in seen:
+                seen.add(child)
+                result.append(child)
+                stack.append(child)
     return result
 
 
@@ -250,9 +304,15 @@ class AppContext:
         self._dl_announced = {}
         self._closed_tabs = []
         self._toast = None
+        self.blocker = Blocker(store, asset_path("blocklist.txt"))
+        self.extensions = ExtensionManager(store)
+        self.interceptor = AdBlockerInterceptor(self.blocker)
         self.default_profile = QWebEngineProfile.defaultProfile()
         self._configure_profile(self.default_profile, persistent=True)
+        self._install_profile_scripts(self.default_profile)
         self.downloads = self.downloads_for(self.default_profile)
+        self.blocker.changed.connect(self._on_blocker_changed)
+        self.extensions.changed.connect(self._on_extensions_changed)
         store.settingsChanged.connect(self._on_setting_changed)
         app.aboutToQuit.connect(self._on_about_to_quit)
 
@@ -266,6 +326,10 @@ class AppContext:
             profile.setHttpCacheMaximumSize(16 * 1024 * 1024)
         try:
             profile.setSpellCheckEnabled(False)
+        except Exception:
+            pass
+        try:
+            profile.setUrlRequestInterceptor(self.interceptor)
         except Exception:
             pass
         s = profile.settings()
@@ -289,10 +353,76 @@ class AppContext:
             except Exception:
                 pass
 
+    # ---- injected scripts (cosmetic ad filtering + custom extensions)
+    @staticmethod
+    def _set_profile_script(profile, name, source):
+        try:
+            coll = profile.scripts()
+            for old in coll.find(name):
+                coll.remove(old)
+            if not source:
+                return
+            script = QWebEngineScript()
+            script.setName(name)
+            script.setSourceCode(source)
+            script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
+            script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+            script.setRunsOnSubFrames(True)
+            coll.insert(script)
+        except (RuntimeError, TypeError, ValueError):
+            pass
+
+    def _cosmetic_js(self):
+        if not self.store.get("cosmetic_filtering", True):
+            return ""
+        return self.blocker.cosmetic_js()
+
+    def _install_profile_scripts(self, profile):
+        self._set_profile_script(profile, "bunbungo-cosmetic", self._cosmetic_js())
+        self._set_profile_script(profile, "bunbungo-extensions", self.extensions.script_js())
+
+    def _refresh_profile_scripts(self):
+        profiles = [self.default_profile]
+        if self._private_profile is not None:
+            profiles.append(self._private_profile)
+        for p in profiles:
+            try:
+                self._install_profile_scripts(p)
+            except RuntimeError:
+                pass
+
+    def _on_blocker_changed(self):
+        self._refresh_profile_scripts()
+        for w in list(self.windows):
+            try:
+                w.refresh_shield()
+            except RuntimeError:
+                pass
+
+    def _on_extensions_changed(self):
+        self._refresh_profile_scripts()
+        for w in list(self.windows):
+            try:
+                w.refresh_extensions_page()
+            except RuntimeError:
+                pass
+        self.reload_web_views()
+
+    def reload_web_views(self):
+        """Reload visible web views so script changes take effect (background tabs stay light)."""
+        for w in list(self.windows):
+            for tab in list(w._visible_tabs()):
+                if tab.view is not None and not tab.loading:
+                    try:
+                        tab.view.reload()
+                    except RuntimeError:
+                        pass
+
     def private_profile(self):
         if self._private_profile is None:
             p = QWebEngineProfile(self.app)
             self._configure_profile(p, persistent=False)
+            self._install_profile_scripts(p)
             self._private_profile = p
             self.downloads_for(p)
         return self._private_profile
@@ -301,7 +431,7 @@ class AppContext:
         key = id(profile)
         mgr = self._downloads.get(key)
         if mgr is None:
-            mgr = DownloadManager(profile, self.store)
+            mgr = DownloadManager(profile, self.store, persist=profile is not self._private_profile)
             mgr.itemChanged.connect(self._on_download_item)
             mgr.listChanged.connect(self._on_downloads_list)
             self._downloads[key] = mgr
@@ -318,6 +448,18 @@ class AppContext:
                     p.settings().setAttribute(attr, bool(value))
                 except Exception:
                     pass
+        elif key == "ad_blocker":
+            self.blocker.set_enabled(bool(value))
+            self._refresh_profile_scripts()
+            for w in list(self.windows):
+                try:
+                    w.refresh_shield()
+                except RuntimeError:
+                    pass
+            self.reload_web_views()
+        elif key == "cosmetic_filtering":
+            self._refresh_profile_scripts()
+            self.reload_web_views()
 
     # ---- windows
     def register_window(self, win):
@@ -395,10 +537,101 @@ class AppContext:
 
 
 # ---------------------------------------------------------------- WebView --
+_UPLOAD_MIME_FILTERS = {
+    "image/": ("Images", "Image files (*.png *.jpg *.jpeg *.gif *.webp *.svg *.bmp *.avif *.ico)"),
+    "video/": ("Videos", "Video files (*.mp4 *.webm *.mkv *.mov *.avi *.m4v *.ogv)"),
+    "audio/": ("Audio", "Audio files (*.mp3 *.wav *.ogg *.flac *.m4a *.opus *.aac)"),
+    "text/": ("Text", "Text files (*.txt *.md *.csv *.log *.json *.xml *.html *.css *.js)"),
+    "application/pdf": ("PDF documents", "PDF documents (*.pdf)"),
+    "application/zip": ("Archives", "Archives (*.zip *.tar *.gz *.xz *.7z *.rar)"),
+    "application/": ("Documents", "Documents (*.pdf *.doc *.docx *.xls *.xlsx *.ppt *.pptx *.zip *.json *.txt)"),
+}
+
+
+def upload_name_filter(accepted_mime_types):
+    """Turn Chromium's accepted MIME list into compact QFileDialog filters."""
+    filters = []
+    seen = set()
+    for raw in accepted_mime_types or []:
+        mime = str(raw or "").strip().lower()
+        if not mime:
+            continue
+        if mime.startswith("."):
+            ext = mime.lstrip(".")
+            key = f".{ext}"
+            if key not in seen:
+                seen.add(key)
+                filters.append(f"{ext.upper()} files (*.{ext})")
+            continue
+        label, pattern = "", ""
+        if "/*" in mime:
+            prefix = mime.split("*", 1)[0]
+            entry = _UPLOAD_MIME_FILTERS.get(prefix)
+            if entry:
+                label, pattern = entry
+        elif mime in _UPLOAD_MIME_FILTERS:
+            label, pattern = _UPLOAD_MIME_FILTERS[mime]
+        else:
+            for prefix, entry in _UPLOAD_MIME_FILTERS.items():
+                if prefix.endswith("/") and mime.startswith(prefix):
+                    label, pattern = entry
+                    break
+        if label and pattern and label not in seen:
+            seen.add(label)
+            filters.append(f"{label} ({pattern[pattern.find('(') + 1 : -1]})")
+    filters.append("All files (*)")
+    return ";;".join(filters)
+
+
 class WebPage(QWebEnginePage):
+    def __init__(self, profile, parent=None, browser=None):
+        super().__init__(profile, parent)
+        self._browser = browser
+
     def javaScriptConsoleMessage(self, level, message, line_number, source_id):
         # Keep the terminal quiet; pages log plenty on their own.
         return
+
+    def chooseFiles(self, mode, old_files, acceptedMimeTypes):
+        """Native, lightweight upload picker that remembers the last folder."""
+        browser = self._browser
+        if browser is None:
+            return []
+        store = browser.store
+        initial = WebPage._upload_dir(store)
+        title = "Upload files"
+        filters = upload_name_filter(acceptedMimeTypes)
+        FM = QWebEnginePage.FileSelectionMode
+        parent = browser
+        options = QFileDialog.Option.DontUseNativeDialog
+        if mode == FM.FileSelectUploadFolder:
+            path = QFileDialog.getExistingDirectory(parent, "Upload folder", initial, options)
+            paths = [path] if path else []
+        elif mode == FM.FileSelectOpenMultiple:
+            paths, _ = QFileDialog.getOpenFileNames(parent, title, initial, filters, options=options)
+        elif mode == FM.FileSelectSave:
+            path, _ = QFileDialog.getSaveFileName(parent, "Save file", initial, filters, options=options)
+            paths = [path] if path else []
+        else:
+            path, _ = QFileDialog.getOpenFileName(parent, title, initial, filters, options=options)
+            paths = [path] if path else []
+        if paths:
+            try:
+                folder = os.path.dirname(os.path.abspath(paths[0]))
+                if os.path.isdir(folder):
+                    store.set("last_upload_dir", folder)
+            except OSError:
+                pass
+        return paths
+
+    @staticmethod
+    def _upload_dir(store):
+        for raw in (store.get("last_upload_dir"), store.get("download_dir")):
+            if raw:
+                path = os.path.abspath(os.path.expanduser(str(raw)))
+                if os.path.isdir(path):
+                    return path
+        return os.path.expanduser("~")
 
 
 class WebView(QWebEngineView):
@@ -406,7 +639,7 @@ class WebView(QWebEngineView):
         super().__init__(tab)
         self.tab = tab
         self.browser = tab.browser
-        page = WebPage(tab.browser.profile, self)
+        page = WebPage(tab.browser.profile, self, tab.browser)
         self.setPage(page)
         page.fullScreenRequested.connect(self.browser.handle_fullscreen_request)
         page.linkHovered.connect(self._on_link_hovered)
@@ -428,11 +661,39 @@ class WebView(QWebEngineView):
                 return
         super().keyPressEvent(event)
 
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        try:
+            self.browser.on_view_focused(self.tab)
+        except RuntimeError:
+            pass
+
     def contextMenuEvent(self, event):
         self.browser.show_page_context_menu(self, event.globalPos())
 
 
 # ------------------------------------------------------------- TabContent --
+class SleepPage(QWidget):
+    """Placeholder shown for a tab whose renderer has been released."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 24, 24, 24)
+        lay.setSpacing(8)
+        lay.addStretch(1)
+        title = QLabel("This tab is sleeping")
+        title.setObjectName("EmptyTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub = QLabel("Memory was freed — switch back and it wakes up automatically.")
+        sub.setObjectName("EmptyText")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub.setWordWrap(True)
+        lay.addWidget(title)
+        lay.addWidget(sub)
+        lay.addStretch(1)
+
+
 class TabContent(QWidget):
     """One browser tab: either a native page or a lazily-created web view."""
 
@@ -451,6 +712,8 @@ class TabContent(QWidget):
         self.last_progress = 0
         self.hidden_since = None
         self.zoom = 1.0
+        self.sleeping = False
+        self._sleep_url = ""
         self._create_native("newtab")
         self.setAutoFillBackground(False)
 
@@ -483,6 +746,8 @@ class TabContent(QWidget):
             page.deleteLater()
 
     def _show_internal(self, name):
+        self.sleeping = False
+        self._sleep_url = ""
         self._destroy_view()
         self._clear_native()
         self._create_native(name)
@@ -516,6 +781,10 @@ class TabContent(QWidget):
         self.view = None
         if view is not None:
             try:
+                view.blockSignals(True)
+            except RuntimeError:
+                pass
+            try:
                 self.stack.removeWidget(view)
             except Exception:
                 pass
@@ -538,6 +807,8 @@ class TabContent(QWidget):
                 name = "newtab"
             self._show_internal(name)
             return
+        self.sleeping = False
+        self._sleep_url = ""
         self._clear_native()
         view = self.ensure_view()
         view.setUrl(url)
@@ -548,6 +819,8 @@ class TabContent(QWidget):
     # ---- lifecycle
     def activate(self):
         self.hidden_since = None
+        if self.sleeping:
+            self.wake()
         view = self.view
         if view is None:
             return
@@ -561,8 +834,66 @@ class TabContent(QWidget):
     def deactivate(self, now):
         if self.hidden_since is None:
             self.hidden_since = now
-        if self.native is not None and self.internal_name == "newtab":
-            pass
+
+    # ---- true memory saver: release the whole web view/renderer
+    def can_sleep(self):
+        if self.view is None or self.sleeping:
+            return False
+        if self.loading:
+            return False
+        url = self.page_url_string()
+        if not url or url.startswith(("bunbungo://", "feather://", "about:blank", "about:srcdoc")):
+            return False
+        try:
+            page = self.view.page()
+            if page is not None and page.recentlyAudible():
+                return False
+        except RuntimeError:
+            return False
+        return True
+
+    def _show_sleep_placeholder(self):
+        self._clear_native()
+        page = SleepPage(self)
+        self.native = page
+        self.stack.addWidget(page)
+        self.stack.setCurrentWidget(page)
+
+    def sleep(self, force=False):
+        """Destroy the WebView (and its renderer) and remember the URL."""
+        if not force and not self.can_sleep():
+            return False
+        if self.view is None:
+            return False
+        url = self.page_url_string()
+        if not url or url.startswith(("bunbungo://", "feather://", "about:blank")):
+            return False
+        if not force and self.loading:
+            return False
+        self._sleep_url = url
+        self.sleeping = True
+        self._destroy_view()
+        self.loading = False
+        self.last_progress = 0
+        self.hidden_since = None
+        if self.isVisible():
+            self._show_sleep_placeholder()
+        return True
+
+    def wake(self):
+        if not self.sleeping:
+            return False
+        url = self._sleep_url
+        self.sleeping = False
+        self._sleep_url = ""
+        if not url:
+            self._clear_native()
+            self._create_native("newtab")
+            self.browser.on_tab_internal(self)
+            return False
+        view = self.ensure_view()
+        view.setUrl(QUrl(url))
+        return True
 
     def page_state(self):
         if self.view is None:
@@ -621,11 +952,71 @@ class TabContent(QWidget):
         if url.startswith("bunbungo://"):
             return self.title
         title = (self.title or url).strip()
-        return f"{title}\n{url}" if url else title
+        base = f"{title}\n{url}" if url else title
+        if self.sleeping:
+            base += "\nSleeping — memory freed (click to wake)"
+        return base
 
     def dispose(self):
         self._destroy_view()
         self._clear_native()
+
+
+# ------------------------------------------------------------- split pane --
+class SplitPane(QFrame):
+    """One side of the split view: a tiny header plus its tab content."""
+
+    def __init__(self, browser, tab):
+        super().__init__()
+        self.browser = browser
+        self.tab = tab
+        self.setObjectName("PaneFrame")
+        self.setProperty("split", "true")
+        self.setProperty("active", "false")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        header = QFrame()
+        header.setObjectName("PaneHeader")
+        header.setFixedHeight(28)
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(8, 0, 4, 0)
+        hl.setSpacing(2)
+        self.title_label = QLabel("")
+        self.title_label.setObjectName("PaneTitle")
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        hl.addWidget(self.title_label, 1)
+        self.unsplit_btn = IconButton("split", "Exit split view (Ctrl+Shift+S)", 24, 13, "text_muted")
+        self.unsplit_btn.clicked.connect(lambda: browser.exit_split())
+        self.close_btn = IconButton("close", "Close this tab", 24, 12, "text_muted", color_role_hover="red")
+        self.close_btn.clicked.connect(lambda: browser.close_tab(browser.tab_index(tab)))
+        hl.addWidget(self.unsplit_btn)
+        hl.addWidget(self.close_btn)
+        lay.addWidget(header)
+        self.body = QVBoxLayout()
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(0)
+        if tab is not None:
+            self.body.addWidget(tab)
+        lay.addLayout(self.body, 1)
+        self.refresh(False)
+
+    def refresh(self, active):
+        self.setProperty("active", "true" if active else "false")
+        repolish(self)
+        self.title_label.setProperty("active", "true" if active else "false")
+        repolish(self.title_label)
+        if self.browser is not None and self.tab is not None:
+            self.title_label.setText(self.browser._tab_label(self.tab))
+            self.title_label.setToolTip(self.tab.tooltip_text() or "")
+
+    def take_tab(self):
+        tab = self.tab
+        if tab is not None:
+            self.body.removeWidget(tab)
+            tab.setParent(None)
+        self.tab = None
+        return tab
 
 
 # ----------------------------------------------------------- BrowserWindow
@@ -651,6 +1042,12 @@ class BrowserWindow(QMainWindow):
         self._resize_cursor_widget = None
         self._resize_orig_cursor = None
         self._closed = False
+        self.split_left = None
+        self.split_right = None
+        self.split_host = None
+        self._split_panes = {}
+        self._emoji_picker = None
+        self._last_text_target = None
 
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setWindowTitle("BunbunGo Private" if self.is_private else "BunbunGo")
@@ -691,6 +1088,7 @@ class BrowserWindow(QMainWindow):
         self._apply_initial_settings()
         self.refresh_bookmark_bar()
         self.refresh_downloads_button()
+        self.refresh_shield()
         self._sync_max_button()
         self.update_ram()
         self.theme.changed.connect(self._on_theme_changed)
@@ -698,6 +1096,7 @@ class BrowserWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
+            app.focusChanged.connect(self._on_app_focus_changed)
 
     # ================================================================ UI
     def _center_on_screen(self):
@@ -797,10 +1196,19 @@ class BrowserWindow(QMainWindow):
         addr_wrap.addWidget(self.address)
         bl.addLayout(addr_wrap, 1)
 
+        self.emoji_btn = IconButton("smile", "Emoji picker (Ctrl+Shift+.)", 34, 18)
+        self.emoji_btn.clicked.connect(lambda: self.show_emoji_picker())
+        self.shield_btn = IconButton("shield", "Ad blocker", 34, 17, "accent")
+        self.shield_btn.clicked.connect(self.toggle_ad_blocker)
+        self.split_btn = IconButton("split", "Split view (Ctrl+Shift+S)", 34, 18)
+        self.split_btn.clicked.connect(self.toggle_split_view)
         self.downloads_btn = IconButton("download", "Downloads (Ctrl+J)", 34, 18)
         self.downloads_btn.clicked.connect(lambda: self.open_internal("downloads"))
         self.menu_btn = IconButton("menu", "Menu", 34, 18)
         self.menu_btn.clicked.connect(lambda: self.show_main_menu(self.menu_btn))
+        bl.addWidget(self.emoji_btn)
+        bl.addWidget(self.shield_btn)
+        bl.addWidget(self.split_btn)
         bl.addWidget(self.downloads_btn)
         bl.addWidget(self.menu_btn)
         outer.addWidget(self.toolbar)
@@ -879,6 +1287,11 @@ class BrowserWindow(QMainWindow):
         self.act_bookmarks = self._make_action("Bookmarks", "Ctrl+Shift+O", lambda: self.open_internal("bookmarks"), "bookmark", "pink")
         self.act_bbar = self._make_action("Show bookmarks bar", "Ctrl+Shift+B", self.toggle_bookmarks_bar, "bookmark")
         self.act_downloads = self._make_action("Downloads", "Ctrl+J", lambda: self.open_internal("downloads"), "download")
+        self.act_extensions = self._make_action("Extensions & filters", "Ctrl+Shift+E", lambda: self.open_internal("extensions"), "puzzle", "yellow")
+        self.act_ad_blocker = self._make_action("Toggle ad blocker", "Ctrl+Shift+A", self.toggle_ad_blocker, "shield")
+        self.act_split = self._make_action("Split view", "Ctrl+Shift+S", self.toggle_split_view, "split")
+        self.act_emoji = self._make_action("Emoji picker", ["Ctrl+Shift+.", "Ctrl+Alt+E"], self.show_emoji_picker, "smile")
+        self.act_free_memory = self._make_action("Free memory now", None, lambda: self.free_memory_now(toast=True), "bolt")
         self.act_find = self._make_action("Find in page", "Ctrl+F", self.show_find, "search")
         self.act_find_next = self._make_action("Find next", "F3", lambda: self.find_next(False))
         self.act_find_prev = self._make_action("Find previous", "Shift+F3", lambda: self.find_next(True))
@@ -940,6 +1353,376 @@ class BrowserWindow(QMainWindow):
         except ValueError:
             return -1
 
+    # ============================================================ split view
+    def split_active(self):
+        return (
+            self.split_host is not None
+            and self.split_left is not None
+            and self.split_right is not None
+            and self.split_left is not self.split_right
+            and self.split_left in self.tab_widgets
+            and self.split_right in self.tab_widgets
+        )
+
+    def _visible_tabs(self):
+        if self.split_active():
+            return [self.split_left, self.split_right]
+        cur = self.current_tab()
+        return [cur] if cur is not None else []
+
+    def enter_split(self, other_tab=None):
+        """Show the current tab next to another tab, side by side."""
+        cur = self.current_tab()
+        if cur is None:
+            return False
+        if self.split_active():
+            return True
+        if other_tab is None:
+            if len(self.tab_widgets) < 2:
+                other_tab = self.new_tab(None, activate=False)
+            else:
+                idx = self.current_index()
+                other_tab = self.tab_widgets[(idx + 1) % len(self.tab_widgets)]
+        if other_tab is None or other_tab is cur or other_tab not in self.tab_widgets:
+            return False
+        li, ri = self.tab_index(cur), self.tab_index(other_tab)
+        left, right = (cur, other_tab) if li <= ri else (other_tab, cur)
+        for t in (left, right):
+            if t.sleeping:
+                t.wake()
+            t.activate()
+        host = QSplitter(Qt.Orientation.Horizontal)
+        host.setObjectName("SplitHost")
+        host.setChildrenCollapsible(False)
+        host.setHandleWidth(4)
+        self.split_left, self.split_right = left, right
+        self.split_host = host
+        self._split_panes = {}
+        for tab in (left, right):
+            self.stack.removeWidget(tab)
+            pane = SplitPane(self, tab)
+            self._split_panes[tab] = pane
+            host.addWidget(pane)
+        host.setStretchFactor(0, 1)
+        host.setStretchFactor(1, 1)
+        host.setSizes([10000, 10000])
+        self.stack.addWidget(host)
+        self.stack.setCurrentWidget(host)
+        self.split_btn.set_icon_name("split", filled=True, color_role="accent", tip="Exit split view (Ctrl+Shift+S)")
+        self._refresh_split_panes()
+        self._on_current_tab_changed(self.current_index())
+        QTimer.singleShot(0, self._balance_split)
+        return True
+
+    def _balance_split(self):
+        host = self.split_host
+        if host is None or not self.split_active():
+            return
+        try:
+            total = host.width()
+            if total > 20:
+                host.setSizes([total // 2, total - total // 2])
+        except RuntimeError:
+            pass
+
+    def exit_split(self):
+        """Return both split tabs to the normal stacked layout."""
+        if self.split_host is None and self.split_left is None and self.split_right is None:
+            return
+        left, right = self.split_left, self.split_right
+        host = self.split_host
+        panes = dict(self._split_panes)
+        self.split_left = None
+        self.split_right = None
+        self.split_host = None
+        self._split_panes = {}
+        for pane in panes.values():
+            try:
+                pane.take_tab()
+            except RuntimeError:
+                pass
+        if host is not None:
+            self.stack.removeWidget(host)
+            host.setParent(None)
+            host.deleteLater()
+        for tab in (left, right):
+            if tab is not None and self.tab_index(tab) >= 0:
+                self.stack.addWidget(tab)
+        self.split_btn.set_icon_name("split", filled=False, color_role="text", tip="Split view (Ctrl+Shift+S)")
+        cur = self.current_tab()
+        if cur is not None:
+            self.stack.setCurrentWidget(cur)
+        visible = set(self._visible_tabs())
+        now = time.monotonic()
+        for t in self.tab_widgets:
+            if t in visible:
+                t.activate()
+            else:
+                t.deactivate(now)
+        self.refresh_shield()
+
+    def toggle_split_view(self):
+        if self.split_active():
+            self.exit_split()
+            self.toast("Split view closed")
+        elif self.enter_split(None):
+            self.toast("Split view — click a pane to make it active")
+
+    def _split_from_menu(self, index):
+        if not (0 <= index < len(self.tab_widgets)):
+            return
+        tab = self.tab_widgets[index]
+        if tab is self.current_tab():
+            self.toggle_split_view()
+        else:
+            self.enter_split(tab)
+
+    def replace_split_pane(self, tab):
+        if not self.split_active() or tab is None or tab not in self.tab_widgets:
+            return
+        if tab in (self.split_left, self.split_right):
+            return
+        cur = self.current_tab()
+        if cur is None or tab is cur:
+            return
+        self.exit_split()
+        idx = self.tab_index(cur)
+        if idx >= 0:
+            self.tabs.blockSignals(True)
+            self.tabs.setCurrentIndex(idx)
+            self.tabs.blockSignals(False)
+        self.enter_split(tab)
+
+    def sleep_tab_from_menu(self, tab):
+        idx = self.tab_index(tab)
+        if idx < 0:
+            return
+        if tab.sleep(force=True):
+            self._refresh_tab(idx)
+            self.toast("Tab is sleeping — memory freed")
+        else:
+            self.toast("This tab can't sleep right now")
+
+    def _refresh_split_panes(self):
+        if not self.split_active():
+            return
+        cur = self.current_tab()
+        for tab, pane in list(self._split_panes.items()):
+            try:
+                pane.refresh(tab is cur)
+            except RuntimeError:
+                pass
+
+    def _focus_pane(self, tab):
+        if not self.split_active() or tab not in (self.split_left, self.split_right):
+            return
+        idx = self.tab_index(tab)
+        if idx >= 0 and idx != self.tabs.currentIndex():
+            self.tabs.setCurrentIndex(idx)
+
+    def on_view_focused(self, tab):
+        if self._closed or not self.split_active():
+            return
+        if tab in (self.split_left, self.split_right):
+            self._focus_pane(tab)
+
+    def _tab_for_widget(self, obj):
+        w = obj
+        for _ in range(14):
+            if isinstance(w, TabContent):
+                return w
+            if not isinstance(w, QWidget) or isinstance(w, BrowserWindow):
+                break
+            w = w.parentWidget()
+        return None
+
+    # ============================================================== ad blocker
+    def refresh_shield(self):
+        if not hasattr(self, "shield_btn"):
+            return
+        enabled = bool(self.store.get("ad_blocker", True))
+        self.shield_btn.set_icon_name(
+            "shield" if enabled else "shield_off",
+            color_role="accent" if enabled else "text_muted",
+        )
+        tab = self.current_tab()
+        blocked = 0
+        if enabled and tab is not None and tab.view is not None:
+            try:
+                blocked = self.context.blocker.blocked_for_url(tab.page_url_string())
+            except Exception:
+                blocked = 0
+        if not enabled:
+            tip = "Ad blocker is off — click to turn it on"
+        elif blocked:
+            tip = f"Ad blocker on — {blocked} request{'s' if blocked != 1 else ''} blocked on this page"
+        else:
+            tip = "Ad blocker is on — click to pause it"
+        self.shield_btn.setToolTip(tip)
+        try:
+            self.act_ad_blocker.setText("Turn off ad blocker" if enabled else "Turn on ad blocker")
+        except Exception:
+            pass
+
+    def toggle_ad_blocker(self):
+        enabled = not bool(self.store.get("ad_blocker", True))
+        self.store.set("ad_blocker", enabled)
+        self.refresh_shield()
+        self.toast("Ad blocker on" if enabled else "Ad blocker off")
+
+    def refresh_extensions_page(self):
+        # Keep the extensions page and settings summary in sync.
+        for tab in list(self.tab_widgets):
+            page = tab.native
+            if page is None:
+                continue
+            refresh = getattr(page, "_refresh_extensions", None)
+            if callable(refresh):
+                try:
+                    refresh()
+                except Exception:
+                    pass
+
+    # ============================================================== emoji
+    def _emoji_picker_widget(self):
+        if self._emoji_picker is None:
+            self._emoji_picker = EmojiPicker(self)
+            self._emoji_picker.emojiChosen.connect(self._insert_emoji)
+        return self._emoji_picker
+
+    @staticmethod
+    def _is_text_input(widget):
+        return isinstance(widget, (QLineEdit, QPlainTextEdit, QTextEdit))
+
+    def _on_app_focus_changed(self, _old, new):
+        """Remember the last text field so toolbar clicks don't lose the target."""
+        if new is None:
+            return
+        try:
+            picker = self._emoji_picker
+            if picker is not None and (new is picker or picker.isAncestorOf(new)):
+                return
+            if new is self or not self.isAncestorOf(new):
+                return
+            if isinstance(new, QAbstractButton):
+                return
+            if self._is_text_input(new):
+                self._last_text_target = new
+            else:
+                # Focus moved to page content / other chrome: don't reuse a
+                # stale input field; the page's focused element gets it instead.
+                self._last_text_target = None
+        except RuntimeError:
+            pass
+
+    def show_emoji_picker(self, anchor=None, target=None):
+        picker = self._emoji_picker_widget()
+        if target is None:
+            target = QApplication.focusWidget()
+            if target is picker or (target is not None and picker.isAncestorOf(target)):
+                target = None
+            if not self._is_text_input(target):
+                remembered = getattr(self, "_last_text_target", None)
+                use_remembered = False
+                if remembered is not None:
+                    try:
+                        use_remembered = (
+                            self._is_text_input(remembered)
+                            and remembered.isVisible()
+                            and self.isAncestorOf(remembered)
+                        )
+                    except RuntimeError:
+                        use_remembered = False
+                target = remembered if use_remembered else None
+        else:
+            if target is picker or (target is not None and picker.isAncestorOf(target)):
+                target = None
+        self._emoji_target = target
+        self._emoji_picker_target_tab = self.current_tab()
+        picker.show_picker(anchor or self.emoji_btn, self.store.get("recent_emojis") or [])
+
+    def _remember_emoji(self, emoji):
+        recents = [e for e in (self.store.get("recent_emojis") or []) if e != emoji]
+        recents.insert(0, emoji)
+        self.store.set("recent_emojis", recents[:24])
+
+    def _insert_emoji(self, emoji):
+        self._remember_emoji(emoji)
+        target = getattr(self, "_emoji_target", None)
+        if target is not None:
+            try:
+                if isinstance(target, QLineEdit):
+                    target.insert(emoji)
+                    target.setFocus()
+                    return
+                if isinstance(target, QPlainTextEdit):
+                    target.insertPlainText(emoji)
+                    target.setFocus()
+                    return
+                if isinstance(target, QTextEdit):
+                    target.insertPlainText(emoji)
+                    target.setFocus()
+                    return
+            except RuntimeError:
+                target = None
+        # Insert into the active web page's focused input/contenteditable area.
+        tab = self.current_tab()
+        if tab is not None and tab.view is not None:
+            js = (
+                "(function(e){try{var a=document.activeElement;if(!a)return false;"
+                "var tag=(a.tagName||'').toUpperCase();"
+                "if(tag==='INPUT'||tag==='TEXTAREA'){"
+                "var start=typeof a.selectionStart==='number'?a.selectionStart:a.value.length;"
+                "var end=typeof a.selectionEnd==='number'?a.selectionEnd:start;"
+                "if(a.value.slice(start,end)!==''||a.value.length===0||!a.value){"
+                "try{if(document.execCommand('insertText',false,e)){a.dispatchEvent(new Event('input',{bubbles:true}));return true;}}catch(_e){}"
+                "}"
+                "a.value=a.value.slice(0,start)+e+a.value.slice(end);"
+                "var pos=start+e.length;try{a.selectionStart=a.selectionEnd=pos;}catch(_2){}"
+                "a.dispatchEvent(new Event('input',{bubbles:true}));return true;}"
+                "if(a.isContentEditable){try{if(document.execCommand('insertText',false,e))return true;}catch(_3){}"
+                "var sel=window.getSelection();if(sel&&sel.rangeCount){var r=sel.getRangeAt(0);"
+                "r.deleteContents();var t=document.createTextNode(e);r.insertNode(t);r.setStartAfter(t);r.collapse(true);"
+                "sel.removeAllRanges();sel.addRange(r);return true;}}"
+                "return false;}catch(_4){return false;}})"
+            )
+            import json as _json
+
+            try:
+                tab.view.page().runJavaScript(
+                    f"({js})({_json.dumps(emoji)})",
+                    lambda ok, b=self: b._emoji_js_done(bool(ok), emoji),
+                )
+                return
+            except Exception:
+                pass
+        self._emoji_copied(emoji)
+
+    def _emoji_js_done(self, ok, emoji):
+        if ok:
+            self.focus_current_content()
+        else:
+            self._emoji_copied(emoji)
+
+    def _emoji_copied(self, emoji):
+        try:
+            QApplication.clipboard().setText(emoji)
+        except Exception:
+            pass
+        self.toast(f"{emoji} copied — paste with Ctrl+V")
+
+    def _search_for(self, text):
+        text = (text or "").strip()
+        if not text:
+            return
+        self.new_tab(self.store.search_url(text), activate=True, focus=False)
+
+    def _copy_text(self, text):
+        try:
+            QApplication.clipboard().setText(text or "")
+        except Exception:
+            pass
+
     def create_native_page(self, name):
         if name == "history":
             return HistoryPage(self)
@@ -947,6 +1730,8 @@ class BrowserWindow(QMainWindow):
             return BookmarksPage(self)
         if name == "downloads":
             return DownloadsPage(self)
+        if name == "extensions":
+            return ExtensionsPage(self)
         if name == "settings":
             return SettingsPage(self)
         if name == "about":
@@ -984,6 +1769,11 @@ class BrowserWindow(QMainWindow):
         self.tabs.setTabText(index, self._tab_label(tab))
         self.tabs.setTabIcon(index, self._tab_icon(tab))
         self.tabs.setTabToolTip(index, tab.tooltip_text())
+        if self.split_active() and tab in self._split_panes:
+            try:
+                self._split_panes[tab].refresh(tab is self.current_tab())
+            except RuntimeError:
+                pass
 
     def _arg_to_url(self, raw):
         raw = (raw or "").strip()
@@ -1011,6 +1801,11 @@ class BrowserWindow(QMainWindow):
                 self.tabs.setCurrentIndex(idx)
                 self.tabs.blockSignals(False)
                 self._on_current_tab_changed(idx)
+                split_idx = session.get("split")
+                if isinstance(split_idx, int) and 0 <= split_idx < len(self.tab_widgets):
+                    partner = self.tab_widgets[split_idx]
+                    if partner is not self.tab_widgets[idx]:
+                        self.enter_split(partner)
         urls = [u for u in urls if u]
         if urls:
             start = 0
@@ -1039,6 +1834,8 @@ class BrowserWindow(QMainWindow):
         self._update_tabs_budget()
         self.stack.addWidget(tab)
         self._refresh_tab(pos)
+        if not activate and self.tabs.count() > 1:
+            tab.hidden_since = time.monotonic()
         target = self.store.to_url(url) if isinstance(url, str) else url
         if target is not None and target.toString() != "bunbungo://newtab":
             tab.navigate(target)
@@ -1066,8 +1863,11 @@ class BrowserWindow(QMainWindow):
         if len(self.tab_widgets) <= 1:
             self.close()
             return
-        was_current = index == self.current_index()
         tab = self.tab_widgets[index]
+        was_current = index == self.current_index()
+        if self.split_active() and tab in (self.split_left, self.split_right):
+            self.exit_split()
+            was_current = True
         if not self.is_private:
             url_str = tab.page_url_string()
             if url_str.startswith(("http://", "https://")):
@@ -1124,20 +1924,28 @@ class BrowserWindow(QMainWindow):
         if self._closed:
             return
         tab = self.tab_widgets[index]
-        self.stack.setCurrentWidget(tab)
-        tab.activate()
+        if self.split_active() and tab not in (self.split_left, self.split_right):
+            # Selecting a third tab leaves split view.
+            self.exit_split()
+        if self.split_active():
+            self.stack.setCurrentWidget(self.split_host)
+        else:
+            self.stack.setCurrentWidget(tab)
+        visible = self._visible_tabs()
+        for t in visible:
+            t.activate()
         now = time.monotonic()
-        for i, other in enumerate(self.tab_widgets):
-            if other is not tab:
+        for other in self.tab_widgets:
+            if other not in visible:
                 other.deactivate(now)
+        if self.split_active():
+            self._refresh_split_panes()
+        self.refresh_shield()
         # close find bar when switching pages
         if self._find_open:
             self.close_find()
         # chrome state
-        if tab.view is not None:
-            self.address.set_url(tab.url)
-        else:
-            self.address.set_url(tab.url)
+        self.address.set_url(tab.url)
         self._update_bookmark_state()
         self._update_nav_buttons()
         self._update_zoom_ui()
@@ -1200,6 +2008,8 @@ class BrowserWindow(QMainWindow):
             self._update_window_title()
 
     def on_tab_url(self, tab, url):
+        if tab.view is None or tab.sleeping:
+            return
         tab.url = url
         idx = self.tab_index(tab)
         if idx < 0:
@@ -1210,8 +2020,11 @@ class BrowserWindow(QMainWindow):
             self._update_bookmark_state()
             self._update_nav_buttons()
             self._update_window_title()
+            self.refresh_shield()
 
     def on_tab_title(self, tab, title):
+        if tab.view is None or tab.sleeping:
+            return
         tab.title = (title or "").strip() or self.store._title_from_url(tab.page_url_string())
         idx = self.tab_index(tab)
         if idx < 0:
@@ -1221,13 +2034,15 @@ class BrowserWindow(QMainWindow):
             self._update_window_title()
 
     def on_tab_icon(self, tab, icon):
+        if tab.view is None or tab.sleeping:
+            return
         tab.favicon = icon if (icon is not None and not icon.isNull()) else None
         idx = self.tab_index(tab)
         if idx >= 0:
             self._refresh_tab(idx)
 
     def on_tab_load_started(self, tab):
-        if self.tab_index(tab) < 0:
+        if self.tab_index(tab) < 0 or tab.view is None or tab.sleeping:
             return
         tab.loading = True
         tab.last_progress = 0
@@ -1239,11 +2054,15 @@ class BrowserWindow(QMainWindow):
             self._update_nav_buttons()
 
     def on_tab_load_progress(self, tab, p):
+        if tab.view is None or tab.sleeping:
+            return
         tab.last_progress = p
         if tab is self.current_tab():
             self.progress.set_progress(p)
 
     def on_tab_load_finished(self, tab, ok):
+        if tab.view is None or tab.sleeping:
+            return
         tab.loading = False
         idx = self.tab_index(tab)
         if idx < 0:
@@ -1254,6 +2073,7 @@ class BrowserWindow(QMainWindow):
             self._set_status("Ready")
             self._update_nav_buttons()
             self._update_zoom_ui()
+            self.refresh_shield()
         if not self.is_private and tab.view is not None:
             url = tab.page_url_string()
             if ok and url.startswith(("http://", "https://")):
@@ -1524,6 +2344,12 @@ class BrowserWindow(QMainWindow):
         menu.addAction(self.act_history)
         menu.addAction(self.act_bookmarks)
         menu.addAction(self.act_downloads)
+        menu.addAction(self.act_extensions)
+        menu.addAction(self.act_emoji)
+        menu.addAction(self.act_free_memory)
+        menu.addSeparator()
+        menu.addAction(self.act_split)
+        menu.addAction(self.act_ad_blocker)
         menu.addSeparator()
         menu.addAction(self.act_find)
         zoom_menu = menu.addMenu(make_icon("zoom_in", self.theme.color("text_muted"), 16), "Zoom")
@@ -1574,6 +2400,24 @@ class BrowserWindow(QMainWindow):
             enabled=bool(url_str and not url_str.startswith("bunbungo://")),
         )
         menu.addSeparator()
+        if self.split_active():
+            if tab in (self.split_left, self.split_right):
+                add("Exit split view", "split", self.exit_split)
+            else:
+                add("Open in split view", "split", lambda: self.replace_split_pane(tab))
+        else:
+            add("Open in split view", "split", lambda: self._split_from_menu(index))
+        visible = self._visible_tabs()
+        if tab.view is not None:
+            add(
+                "Sleep tab (free memory)",
+                "moon",
+                lambda: self.sleep_tab_from_menu(tab),
+                enabled=tab not in visible,
+            )
+        elif tab.sleeping:
+            add("Tab is sleeping — memory freed", "moon", lambda: None, enabled=False)
+        menu.addSeparator()
         add("Close tab", "close", lambda: self.close_tab(index))
         add(
             "Close other tabs",
@@ -1613,6 +2457,25 @@ class BrowserWindow(QMainWindow):
         def add_action(text, icon_name, action, enabled=True):
             return add(text, icon_name, lambda: page.triggerAction(action), enabled=enabled)
 
+        def edit_flag(name):
+            try:
+                return bool(req.editFlags() & getattr(QWebEngineContextMenuRequest.EditFlag, name))
+            except Exception:
+                return False
+
+        selected_text = ""
+        if req is not None:
+            try:
+                selected_text = req.selectedText() or ""
+            except Exception:
+                selected_text = ""
+
+        def copy_selection():
+            if selected_text:
+                self._copy_text(selected_text)
+            else:
+                page.triggerAction(WA.Copy)
+
         link_url = ""
         if req is not None:
             try:
@@ -1623,8 +2486,8 @@ class BrowserWindow(QMainWindow):
                 link_url = ""
         if link_url:
             add("Open link in new tab", "external", lambda: self.new_tab(QUrl(link_url), activate=False), role="accent")
-            add("Open link in new private window", "private", lambda: self.context.open_private_window([link_url]))
-            add("Copy link address", "copy", lambda: QApplication.clipboard().setText(link_url))
+            add("Open link in private window", "private", lambda: self.context.open_private_window([link_url]))
+            add("Copy link address", "copy", lambda: self._copy_text(link_url))
             menu.addSeparator()
 
         media_url = ""
@@ -1638,7 +2501,9 @@ class BrowserWindow(QMainWindow):
                 media_url = ""
         if media_url:
             add("Open image in new tab", "external", lambda: self.new_tab(QUrl(media_url), activate=False))
-            add("Copy image address", "copy", lambda: QApplication.clipboard().setText(media_url))
+            add("Copy image", "copy", lambda: page.triggerAction(WA.CopyImageToClipboard))
+            add("Save image", "download", lambda: page.triggerAction(WA.DownloadImageToDisk))
+            add("Copy image address", "copy", lambda: self._copy_text(media_url))
             menu.addSeparator()
 
         editable = False
@@ -1647,13 +2512,26 @@ class BrowserWindow(QMainWindow):
                 editable = bool(req.isContentEditable())
             except Exception:
                 editable = False
+            if not editable:
+                editable = any(edit_flag(n) for n in ("CanPaste", "CanCut", "CanDelete", "CanUndo", "CanRedo"))
+        snippet = " ".join((selected_text or "").split())
         if editable:
-            add_action("Cut", "copy", WA.Cut)
-            add_action("Copy", "copy", WA.Copy)
-            add_action("Paste", "copy", WA.Paste)
-            add_action("Select all", "copy", WA.SelectAll)
+            add("Cut", "copy", lambda: page.triggerAction(WA.Cut), enabled=bool(selected_text) or edit_flag("CanCut"))
+            add("Copy", "copy", copy_selection, enabled=bool(selected_text) or edit_flag("CanCopy"))
+            add("Paste", "clipboard", lambda: page.triggerAction(WA.Paste))
+            add("Paste as plain text", "clipboard", lambda: page.triggerAction(WA.PasteAndMatchStyle))
+            add("Select all", "check", lambda: page.triggerAction(WA.SelectAll))
+            if snippet:
+                label = snippet[:28] + ("…" if len(snippet) > 28 else "")
+                add(f"Search the web for “{label}”", "search", lambda: self._search_for(selected_text))
             menu.addSeparator()
         else:
+            if snippet:
+                label = snippet[:28] + ("…" if len(snippet) > 28 else "")
+                add("Copy", "copy", copy_selection, role="accent")
+                add(f"Search the web for “{label}”", "search", lambda: self._search_for(selected_text))
+                menu.addSeparator()
+            add_action("Select all", "check", WA.SelectAll)
             try:
                 h = view.history()
                 can_back = h.canGoBack()
@@ -1677,7 +2555,7 @@ class BrowserWindow(QMainWindow):
                 lambda: self._toggle_bookmark(web_url),
                 role="pink",
             )
-            add("Copy page address", "copy", lambda: QApplication.clipboard().setText(web_url))
+            add("Copy page address", "copy", lambda: self._copy_text(web_url))
             menu.addSeparator()
         add_action("Inspect element", "settings", WA.InspectElement)
         self._exec_menu_clamped(menu, global_pos)
@@ -1927,6 +2805,8 @@ class BrowserWindow(QMainWindow):
             self.status_bar.setVisible(bool(value))
         elif key == "memory_saver" and not value:
             self._unfreeze_all()
+        elif key in ("ad_blocker", "cosmetic_filtering"):
+            self.refresh_shield()
 
     def _unfreeze_all(self):
         for tab in self.tab_widgets:
@@ -1953,9 +2833,9 @@ class BrowserWindow(QMainWindow):
         except (TypeError, ValueError):
             discard_after = 120.0
         now = time.monotonic()
-        current = self.current_index()
-        for i, tab in enumerate(self.tab_widgets):
-            if i == current or tab.view is None or tab.hidden_since is None:
+        visible = set(self._visible_tabs())
+        for tab in self.tab_widgets:
+            if tab in visible or tab.view is None or tab.hidden_since is None:
                 continue
             page = tab.view.page()
             if page is None:
@@ -1965,12 +2845,36 @@ class BrowserWindow(QMainWindow):
                     continue
                 idle = now - tab.hidden_since
                 state = page.lifecycleState()
-                if idle > discard_after and state != LifecycleState.Discarded:
-                    page.setLifecycleState(LifecycleState.Discarded)
+                if idle > discard_after:
+                    # Real memory saver: release the WebView and its renderer.
+                    if tab.sleep():
+                        self._refresh_tab(self.tab_index(tab))
+                        continue
+                    if state != LifecycleState.Discarded:
+                        page.setLifecycleState(LifecycleState.Discarded)
                 elif idle > FREEZE_AFTER and state == LifecycleState.Active:
                     page.setLifecycleState(LifecycleState.Frozen)
             except RuntimeError:
                 continue
+
+    def free_memory_now(self, toast=False):
+        """Immediately sleep every background tab we safely can."""
+        visible = set(self._visible_tabs())
+        count = 0
+        for tab in self.tab_widgets:
+            if tab in visible or tab.view is None:
+                continue
+            try:
+                if tab.sleep():
+                    count += 1
+            except RuntimeError:
+                continue
+        if toast:
+            if count:
+                self.toast(f"Freed memory from {count} background tab{'s' if count != 1 else ''}")
+            else:
+                self.toast("No background tabs to free right now")
+        return count
 
     def update_ram(self):
         if self._closed:
@@ -2044,6 +2948,10 @@ class BrowserWindow(QMainWindow):
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.MouseButtonPress:
             if isinstance(obj, QWidget) and obj.window() is self and event.button() == Qt.MouseButton.LeftButton:
+                if self.split_active() and not self._closed:
+                    tab = self._tab_for_widget(obj)
+                    if tab is not None and tab in (self.split_left, self.split_right):
+                        self._focus_pane(tab)
                 if not (self.isFullScreen() or self.isMaximized() or self._closed):
                     edges = self._edges_at(event.globalPosition().toPoint())
                     if edges is not None:
@@ -2066,8 +2974,15 @@ class BrowserWindow(QMainWindow):
                 url = tab.page_url_string() or "bunbungo://newtab"
                 tabs.append({"url": url, "title": tab.title})
             active = max(0, self.current_index())
+            split = None
+            if self.split_active():
+                ci = self.current_index()
+                other = self.split_right if self.current_tab() is self.split_left else self.split_left
+                si = self.tab_index(other)
+                if si >= 0 and si != ci:
+                    split = si
             if self.store.get("restore_session"):
-                self.store.save_session(tabs, active)
+                self.store.save_session(tabs, active, split=split)
             else:
                 self.store.save_session([], 0)
             geo = bytes(self.saveGeometry().toBase64()).decode("ascii")

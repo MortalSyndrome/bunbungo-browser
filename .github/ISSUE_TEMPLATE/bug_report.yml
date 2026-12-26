@@ -36,7 +36,7 @@ body:
     attributes:
       label: BunbunGo version
       description: Output of `bunbungo --version`
-      placeholder: BunbunGo 2.0.1
+      placeholder: BunbunGo 3.0.0
     validations:
       required: true
   - type: input
