@@ -307,7 +307,7 @@ class AppContext:
         self.blocker = Blocker(store, asset_path("blocklist.txt"))
         self.extensions = ExtensionManager(store)
         self.interceptor = AdBlockerInterceptor(self.blocker)
-        self.default_profile = QWebEngineProfile.defaultProfile()
+        self.default_profile = QWebEngineProfile("Default", app)
         self._configure_profile(self.default_profile, persistent=True)
         self._install_profile_scripts(self.default_profile)
         self.downloads = self.downloads_for(self.default_profile)
@@ -321,6 +321,8 @@ class AppContext:
         if persistent:
             profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
             profile.setHttpCacheMaximumSize(50 * 1024 * 1024)
+            profile.setPersistentCookiesPolicy(
+                QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
         else:
             profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
             profile.setHttpCacheMaximumSize(16 * 1024 * 1024)
@@ -3174,6 +3176,7 @@ def main(argv=None):
         win = BrowserWindow(context, private=False, initial_urls=urls)
     show_window(win)
     rc = app.exec()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
     if started:
         try:
             server.close()
